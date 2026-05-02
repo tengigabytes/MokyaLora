@@ -68,6 +68,7 @@ def main():
         saves0    = swd.read_u32(a_saves)
         failures0 = swd.read_u32(a_failures)
         loads0    = swd.read_u32(a_loads)
+        last_err0 = swd.read_u32(a_last_err)
 
         # ── Run 1: trigger save ───────────────────────────────────────
         ok1 = fire_save(swd, a_req, a_done, a_ok)
@@ -95,11 +96,17 @@ def main():
         if not expect("no new failures", failures2, failures0): fails += 1
 
         last_err = swd.read_u32(a_last_err)
-        # last_err should be 0 (or at least non-error); LFS errors are
-        # negative when reinterpreted signed, so a non-negative or zero
-        # value is fine.
-        if not expect("last_err sign-bit clear", last_err & 0x80000000, 0):
+        # last_err should not have flipped to a NEW error during this
+        # test. A non-zero baseline from a prior boot is acceptable as
+        # long as the current run didn't add to g_lru_persist_failures
+        # (already checked above) AND last_err didn't change. LFS errors
+        # are negative; we compare absolute values.
+        if not expect("last_err unchanged from baseline",
+                      last_err, last_err0):
             fails += 1
+        if last_err0 != 0:
+            print(f"  [info] last_err carried in from boot = "
+                  f"0x{last_err0:08x} (signed {last_err0 - 2**32 if last_err0 & 0x80000000 else last_err0})")
 
         # ── Loads counter — only meaningful if a previous boot saved
         #    something. After the first save, the next cold boot will

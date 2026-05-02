@@ -1,6 +1,6 @@
 # Firmware Status
 
-Last updated: 2026-05-01. Authoritative for current phase and commit state.
+Last updated: 2026-05-02. Authoritative for current phase and commit state.
 For full narrative history see `docs/archive/phase2-log.md`.
 
 ---
@@ -55,17 +55,15 @@ For full narrative history see `docs/archive/phase2-log.md`.
 
 | Script | Phase | Last result |
 |--------|-------|------------|
-| `test_l1_notif.py` | Phase 8 | 9/9 PASS |
+| `test_l1_notif.py` | Phase 8 | 8/8 PASS |
 | `test_l1_draft_lfs.py` | Phase 6 | 9/9 PASS |
-| `test_l1_lru_lfs.py` | Phase 7 | 8/8 PASS, loads=1 ✓ |
+| `test_l1_lru_lfs.py` | Phase 7 | 8/8 PASS (boot last_err=-5 carry, see H-12) |
 | `test_l1_hwdiag_chgctrl.py` | Phase 4.3 | 9/9 PASS |
+| `test_l1_rtc.py` | Phase 9 | 10/10 PASS — Session 2, commit `aff0aa2` |
+| `test_l1_dm_timestamp.py` | Phase 9b | 5/5 PASS — Session 2 |
+| `test_l1_notif_stress.py` | Phase 8 | 7/7 PASS — Session 2 |
+| `run_l1_suite.sh` (master) | — | 7/7 tests, 56/56 criteria PASS |
 | `test_ipc_config.sh` | B3 | PASS (all 4 phases) |
-
-**Gaps** (scheduled for Session 2 of the current plan):
-- Phase 9 RTC harness (`test_l1_rtc.py`) — missing
-- Phase 8 notification stress (`test_l1_notif_stress.py`) — missing
-- Phase 9b DM timestamp (`test_l1_dm_timestamp.py`) — missing
-- Master runner + report generator (`run_l1_suite.sh`) — missing
 
 ---
 

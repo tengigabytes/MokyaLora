@@ -1,6 +1,6 @@
 # TODO_NEXT
 
-Prioritised work backlog as of 2026-05-01.
+Prioritised work backlog as of 2026-05-02.
 For bug details see `docs/current-state/known-issues.md`.
 
 ---
@@ -11,9 +11,9 @@ For bug details see `docs/current-state/known-issues.md`.
 |---|------|--------|-------|-----------|------|
 | H-1 | Power button (GPIO 33) driver | SOS Z-1/Z-2/Z-3 entirely | `firmware/core1/src/power/` | Implement `power_button.{c,h}` with ISR + debounce | 2–3h |
 | H-2 | BQ27441 cold-boot NACK workaround | Fuel gauge unreliable on 20% of cold boots | `fuel_gauge_task.c` | Investigate GPOUT pull-up; add 500 ms init retry | 1h |
-| H-3 | Phase 9 RTC harness | Known-good confidence in RTC cross-reboot | `scripts/test_l1_rtc.py` | Write + run on Rev A | 2h |
-| H-4 | Phase 8 notification stress harness | Slot-eviction + SOS bypass unverified | `scripts/test_l1_notif_stress.py` | Write + run on Rev A | 2h |
-| H-5 | Phase 9b DM timestamp harness | Epoch field regression unverified | `scripts/test_l1_dm_timestamp.py` | Write + run on Rev A | 1h |
+| ~~H-3~~ | ~~Phase 9 RTC harness~~ | ✅ Session 2 (commit `aff0aa2`) — `scripts/test_l1_rtc.py` | — | — |
+| ~~H-4~~ | ~~Phase 8 notification stress harness~~ | ✅ Session 2 — `scripts/test_l1_notif_stress.py` | — | — |
+| ~~H-5~~ | ~~Phase 9b DM timestamp harness~~ | ✅ Session 2 — `scripts/test_l1_dm_timestamp.py` | — | — |
 
 ---
 
@@ -21,7 +21,7 @@ For bug details see `docs/current-state/known-issues.md`.
 
 | # | Item | Blocks | Files | Next step | Est. |
 |---|------|--------|-------|-----------|------|
-| M-1 | Master test runner + report generator | No single pass/fail gate | `scripts/run_l1_suite.sh` | Implement + integrate all test_l1_*.py | 2h |
+| ~~M-1~~ | ~~Master test runner + report generator~~ | ✅ Session 2 — `scripts/run_l1_suite.sh` (7/7, 56/56 PASS) | — | — |
 | M-2 | Peer-loop DM PKI test | RF path confidence | `scripts/test_loop_dm_pki.py` | Write N-round PKI DM loop; verify 0 drops | 2–3h |
 | M-3 | LFS truncate-recovery test (#59) | Crash-safety of LFS writes | `scripts/test_c1_lfs_truncate.py` | Mid-write reset + verify reformat/skip | 2h |
 | M-4 | LFS metadata-corrupt test (#60) | Auto-format-on-corrupt path | `scripts/test_c1_lfs_meta_corrupt.py` | SWD-overwrite superblock + reboot + verify | 2h |
@@ -64,10 +64,10 @@ Pass criteria: heap_free decline < 500 B over 4 h, WD silent count = 0, failures
 
 ## Session schedule
 
-| Session | Scope | Estimated |
-|---------|-------|----------|
-| 1 (current) | Full doc reorganization (Workstream A + C) | ✅ in progress |
-| 2 | H-3 + H-4 + H-5 + M-1 (L1 harnesses + master runner) | 5–6h |
-| 3 | M-2 (peer-loop PKI DM) | 2–3h |
+| Session | Scope | Status |
+|---------|-------|--------|
+| 1 | Full doc reorganization (Workstream A + C) | ✅ done (commit `8d9aaba`) |
+| 2 | H-3 + H-4 + H-5 + M-1 (L1 harnesses + master runner) | ✅ done (commit `aff0aa2`, 7/7 + 56/56 PASS) |
+| 3 (next) | M-2 (peer-loop PKI DM) — or H-1 (power button) for SOS unblock | 2–3h |
 | 4 | M-3 + M-4 + M-5 + M-6 (LFS stress + latency) | 4–5h |
 | 5 | 4-hour soak harness + run | 2h + 4h soak |

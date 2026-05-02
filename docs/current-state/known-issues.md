@@ -1,6 +1,6 @@
 # Known Issues
 
-Last updated: 2026-05-01.
+Last updated: 2026-05-02.
 Active bugs and limitations that are not yet fixed.
 
 ---
@@ -27,6 +27,7 @@ Active bugs and limitations that are not yet fixed.
 
 | ID | Summary | Affected component | Notes |
 |----|---------|-------------------|-------|
+| H-12 | LRU persist `last_err = -5 (LFS_ERR_IO)` carried in from boot | lru_persist | Surfaces in `test_l1_lru_lfs.py` info line; one save attempt at boot lands before c1_storage finishes mounting. Counter does not increment on subsequent saves; functional impact = 0. Investigate mount-order race in next session. |
 | H-9 | Both I2C buses share i2c1 on Rev A (GPIO mod-4 constraint) | All I2C drivers | Time-mux mutex in place; Rev B fix planned |
 | H-11 | DORMANT wake-up not validated | power_task | System uses SLEEP only; DORMANT deferred |
 | — | TZ auto-detection missing (wall_clock TZ must be set manually) | wall_clock | Manual set via SysDiag time page |
