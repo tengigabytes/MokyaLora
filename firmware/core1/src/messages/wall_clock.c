@@ -43,6 +43,27 @@ volatile uint32_t g_wc_failures      __attribute__((used)) = 0u;
 volatile uint32_t g_wc_gnss_applies  __attribute__((used)) = 0u;
 volatile uint32_t g_wc_gnss_drops    __attribute__((used)) = 0u;
 
+/* SWD-driven test triggers. Drained by wall_clock_poll_swd_triggers,
+ * called from bridge_task. Single dispatch interface keeps SRAM use
+ * minimal: host writes opcode + arg, then bumps _request; firmware
+ * runs the op and mirrors _request into _done.
+ *
+ *   op = WC_SWD_OP_SET_UNIX  : arg = u32 epoch (good until 2106)
+ *   op = WC_SWD_OP_FLUSH     : arg ignored; ok = 1 on success
+ *   op = WC_SWD_OP_SET_TZ    : arg = (int16_t) minutes (sign-extended)
+ *   op = WC_SWD_OP_SET_GNSS  : arg = 0 or 1
+ */
+volatile uint32_t g_wc_swd_arg     __attribute__((used)) = 0u;
+volatile uint8_t  g_wc_swd_op      __attribute__((used)) = 0u;
+volatile uint8_t  g_wc_swd_request __attribute__((used)) = 0u;
+volatile uint8_t  g_wc_swd_done    __attribute__((used)) = 0u;
+volatile uint8_t  g_wc_swd_ok      __attribute__((used)) = 0u;
+
+#define WC_SWD_OP_SET_UNIX  1u
+#define WC_SWD_OP_FLUSH     2u
+#define WC_SWD_OP_SET_TZ    3u
+#define WC_SWD_OP_SET_GNSS  4u
+
 void wall_clock_set_unix(uint64_t unix_secs)
 {
     g_wc_set_unix = unix_secs;
@@ -244,4 +265,29 @@ void wall_clock_init(void)
                                   pdMS_TO_TICKS(WALL_CLOCK_FLUSH_MS),
                                   pdTRUE, NULL, flush_cb);
     if (s_flush_timer != NULL) xTimerStart(s_flush_timer, 0);
+}
+
+void wall_clock_poll_swd_triggers(void)
+{
+    uint8_t req = g_wc_swd_request;
+    if (req == g_wc_swd_done) return;
+    g_wc_swd_ok = 1u;
+    switch (g_wc_swd_op) {
+        case WC_SWD_OP_SET_UNIX:
+            wall_clock_set_unix((uint64_t)g_wc_swd_arg);
+            break;
+        case WC_SWD_OP_FLUSH:
+            g_wc_swd_ok = wall_clock_flush_now() ? 1u : 0u;
+            break;
+        case WC_SWD_OP_SET_TZ:
+            wall_clock_set_tz_offset_min((int16_t)(int32_t)g_wc_swd_arg);
+            break;
+        case WC_SWD_OP_SET_GNSS:
+            wall_clock_gnss_sync_set_enabled(g_wc_swd_arg != 0u);
+            break;
+        default:
+            g_wc_swd_ok = 0u;
+            break;
+    }
+    g_wc_swd_done = req;
 }

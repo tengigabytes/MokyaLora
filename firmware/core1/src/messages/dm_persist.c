@@ -61,6 +61,20 @@ volatile uint8_t  g_dm_inject_ack_state     __attribute__((used)) = 0u;
 volatile uint32_t g_dm_inject_ack_request   __attribute__((used)) = 0u;
 volatile uint32_t g_dm_inject_ack_done      __attribute__((used)) = 0u;
 
+/* Phase 9b — inbound DM injection trigger. Mirrors outbound but lands
+ * via dm_store_ingest_inbound, so dm_msg_t.epoch is captured against
+ * the live wall_clock state at inject time. Used by test_l1_dm_timestamp
+ * to verify epoch is 0 pre-sync and a fresh unix-second post-sync.
+ *
+ * SRAM-tight: REUSES the outbound inject argument slots
+ *   peer       <- g_dm_inject_outbound_peer
+ *   seq        <- g_dm_inject_outbound_packet_id (semantic alias)
+ *   text       <- g_dm_persist_last_text (shared diag buffer)
+ *   text_len   <- g_dm_inject_outbound_text_len
+ * Tests serialise the two paths so the field reuse is safe. */
+volatile uint8_t  g_dm_inject_inbound_request  __attribute__((used)) = 0u;
+volatile uint8_t  g_dm_inject_inbound_done     __attribute__((used)) = 0u;
+
 /* T1.B3 — DM indexed reader. Test scripts SWD-write
  * g_dm_query_peer_id + g_dm_query_idx, then bump g_dm_query_request.
  * Bridge_task polls and writes the queried dm_msg_t fields into the
@@ -346,6 +360,24 @@ void dm_persist_poll_swd_triggers(void)
             dm_store_update_ack(g_dm_inject_ack_packet_id,
                                 (dm_ack_state_t)g_dm_inject_ack_state);
             g_dm_inject_ack_done = req;
+        }
+    }
+    /* Inbound DM injection — text comes from g_dm_persist_last_text
+     * and arg slots are shared with outbound (see header comment on
+     * g_dm_inject_inbound_request). meta = NULL → unknown radio fields. */
+    {
+        uint8_t req = g_dm_inject_inbound_request;
+        if (req != g_dm_inject_inbound_done) {
+            uint16_t len = g_dm_inject_outbound_text_len;
+            if (len > DM_PERSIST_DIAG_TEXT_MAX) len = DM_PERSIST_DIAG_TEXT_MAX;
+            uint8_t scratch[DM_PERSIST_DIAG_TEXT_MAX];
+            for (uint16_t i = 0; i < len; i++) {
+                scratch[i] = g_dm_persist_last_text[i];
+            }
+            dm_store_ingest_inbound(g_dm_inject_outbound_peer,
+                                    g_dm_inject_outbound_packet_id, /* seq */
+                                    scratch, len, NULL);
+            g_dm_inject_inbound_done = req;
         }
     }
     /* DM indexed reader — fills the same diag globals the load path

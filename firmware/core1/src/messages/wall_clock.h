@@ -82,6 +82,11 @@ void     wall_clock_init(void);
 /* Force-flush the current time + TZ + GNSS-sync flag to LFS. */
 bool     wall_clock_flush_now(void);
 
+/* Drain SWD-driven test triggers (set_unix / flush / set_tz / set_gnss).
+ * Cheap; polls a few volatile uint32s per call. bridge_task calls this
+ * once per loop iteration. */
+void     wall_clock_poll_swd_triggers(void);
+
 #ifdef __cplusplus
 }
 #endif

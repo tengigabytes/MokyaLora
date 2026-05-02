@@ -427,6 +427,8 @@ static void bridge_task(void *pv)
         dm_persist_poll_swd_triggers();
         metrics_history_poll_swd_triggers();
         c1_storage_poll_swd_triggers();
+        wall_clock_poll_swd_triggers();
+        notification_poll_swd_triggers();
 
         /* ── Phase 6 (Task #70) draft_store self-test trigger ── *
          *

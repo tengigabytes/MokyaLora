@@ -62,8 +62,10 @@
  * file buffers (NULL passed to lfs_file_config so it lfs_malloc's). */
 /* Phase 5 — trace facility + CPU load task added ~64 B BSS; trim heap
  * by 256 B to reclaim MSP guard headroom. ucHeap is in .bss so this
- * directly grows the available margin between .bss end and StackTop. */
-#define configTOTAL_HEAP_SIZE                   ( 52 * 1024 - 256 )
+ * directly grows the available margin between .bss end and StackTop.
+ * Phase 8/9 L1 SWD-trigger globals added ~28 B BSS; trim a further
+ * 32 B to keep the MSP guard ≥ 2 KB. */
+#define configTOTAL_HEAP_SIZE                   ( 52 * 1024 - 288 )
 
 /* ── Interrupt priorities ────────────────────────────────────────────────── */
 /* Per the RP2350_ARM_NTZ port README, configMAX_SYSCALL_INTERRUPT_PRIORITY

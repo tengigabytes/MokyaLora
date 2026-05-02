@@ -160,6 +160,11 @@ typedef struct {
 
 const notif_diag_t *notification_get_diag(void);
 
+/* Drain SWD-driven test triggers (event inject / dirty pulse / per-conv
+ * upsert). Polls a few volatile uint32s per call. Bridge_task calls
+ * this once per loop iteration. */
+void notification_poll_swd_triggers(void);
+
 #ifdef __cplusplus
 }
 #endif

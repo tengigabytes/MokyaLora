@@ -35,6 +35,36 @@ volatile uint8_t  g_notif_event_last     __attribute__((used)) = 0xFFu;
 volatile uint8_t  g_notif_master_enable  __attribute__((used)) = 1u;
 volatile uint8_t  g_notif_dirty_flag     __attribute__((used)) = 0u;
 
+/* SWD-driven test trigger — single dispatch interface (SRAM-tight).
+ * Host fills the _arg fields, sets _op, then bumps _request; firmware
+ * runs the op and mirrors _request → _done. _result holds the op-
+ * specific return value (e.g. per_conv slot index or resolved mode).
+ *
+ *   op = NOTIF_SWD_OP_INJECT_EVENT
+ *     arg_u32  = node_num (0 = N/A)
+ *     arg_u8a  = notif_event_t
+ *     arg_u8b  = channel_idx (0xFF = N/A)
+ *     post: g_notif_mode_last = resolver output
+ *
+ *   op = NOTIF_SWD_OP_DIRTY_PULSE  : marks settings dirty, no args
+ *
+ *   op = NOTIF_SWD_OP_PER_CONV_UPSERT
+ *     arg_u32  = node_num
+ *     arg_u8a  = notif_mode_t
+ *     post: _result = slot index (0xFF if full)
+ */
+volatile uint32_t g_notif_swd_arg_u32 __attribute__((used)) = 0u;
+volatile uint8_t  g_notif_swd_arg_u8a __attribute__((used)) = 0u;
+volatile uint8_t  g_notif_swd_arg_u8b __attribute__((used)) = 0xFFu;
+volatile uint8_t  g_notif_swd_op      __attribute__((used)) = 0u;
+volatile uint8_t  g_notif_swd_request __attribute__((used)) = 0u;
+volatile uint8_t  g_notif_swd_done    __attribute__((used)) = 0u;
+volatile uint8_t  g_notif_swd_result  __attribute__((used)) = 0xFFu;
+
+#define NOTIF_SWD_OP_INJECT_EVENT     1u
+#define NOTIF_SWD_OP_DIRTY_PULSE      2u
+#define NOTIF_SWD_OP_PER_CONV_UPSERT  3u
+
 /* ── Defaults ──────────────────────────────────────────────────────── */
 
 void notif_settings_set_defaults(notif_settings_t *s)
@@ -315,4 +345,30 @@ void notification_event(notif_event_t ev, uint8_t ch_idx, uint32_t node_num)
 const notif_diag_t *notification_get_diag(void)
 {
     return &s_diag;
+}
+
+void notification_poll_swd_triggers(void)
+{
+    uint8_t req = g_notif_swd_request;
+    if (req == g_notif_swd_done) return;
+    switch (g_notif_swd_op) {
+        case NOTIF_SWD_OP_INJECT_EVENT:
+            notification_event((notif_event_t)g_notif_swd_arg_u8a,
+                               g_notif_swd_arg_u8b,
+                               g_notif_swd_arg_u32);
+            break;
+        case NOTIF_SWD_OP_DIRTY_PULSE:
+            notification_settings_dirty();
+            break;
+        case NOTIF_SWD_OP_PER_CONV_UPSERT:
+            g_notif_swd_result = notif_per_conv_upsert(
+                &s_settings,
+                g_notif_swd_arg_u32,
+                (notif_mode_t)g_notif_swd_arg_u8a);
+            notification_settings_dirty();
+            break;
+        default:
+            break;
+    }
+    g_notif_swd_done = req;
 }
