@@ -1,0 +1,108 @@
+# Firmware Status
+
+Last updated: 2026-05-01. Authoritative for current phase and commit state.
+For full narrative history see `docs/archive/phase2-log.md`.
+
+---
+
+## Milestone Matrix
+
+| Milestone | Description | Status | Landing commit |
+|-----------|-------------|--------|---------------|
+| M1 | IPC byte bridge — staged delivery, TX accumulation, Config IPC | ✅ Done | — |
+| M2 | Doorbell-driven IPC, graceful reboot (P2-10), flash write safety (P2-11) | ✅ Done | — |
+| M3.1/3.2 | TFT display + LVGL v9 | ✅ Done | — |
+| M3.3 | Keypad PIO+DMA scan, debounce, LVGL consumer, landscape 320×240 | ✅ Done | — |
+| M3.4.1 | Shared I2C bus module (time-muxed i2c1, GPIO 6/7 + 34/35) | ✅ Done | — |
+| M3.4.2 | BQ25622 charger driver (WD kick, TS/TDIE ADC, HIZ, BATFET) | ✅ Done | — |
+| M3.4.3 | LM27965 LED driver (TFT BL / kbd BL / indicators) | ✅ Done | — |
+| M3.4.4 | BQ27441 fuel gauge stub | ✅ Done | — |
+| M3.4.5a | LPS22HH barometer + sensor-bus I2C baudrate fix (P2-14) | ✅ Done | — |
+| M3.4.5b | LIS2MDL magnetometer (X/Y/Z µT×10, split read workaround) | ✅ Done | — |
+| M3.4.5c | LSM6DSV16X 6-axis IMU (accel±2g / gyro±250dps, BDU single burst) | ✅ Done | — |
+| M3.4.5d | Teseo-LIV3FL GNSS — NMEA parser, `$PSTMSETPAR` rate API, RF diag | ✅ Done | — |
+| M3.6 | MIEF font driver (.incbin 831 KB, 19 320 glyphs, CJK+Bopomofo) | ✅ Done | — |
+| Phase 1.6 | Personalised LRU cache 64-entry, flash-persisted, RTT key-inject | ✅ Done | — |
+| Phase 1.6.1 | LRU bump 64→128 entries; scratch moved to FreeRTOS heap | ✅ Done | — |
+| M3.5 Ph1 | IpcGpsBuf bridge + dummy NMEA injector, Meshtastic GPS stub | ✅ Done | — |
+| M5 Ph1 | RX_TEXT Core 0→Core 1→LVGL one-way, messages_view | ✅ Done | — |
+| M5 Ph2 | FIFO-8 inbox, scroll, outbound IPC_CMD_SEND_TEXT | ✅ Done | — |
+| M5 closure | Cascade single-source-of-truth, dual-session race eliminated (P0-3) | ✅ Done | — |
+| B2 | IPC config soft-reload — LoRa subset (3 keys, no MCU reset) | ✅ Done | — |
+| B3 | IPC config surface — 88 keys / 15 groups, per-channel discriminator | ✅ Done | `728dfa59d` (sub) |
+| Phase 6 | draft_store LFS migration (`/.draft_XXXXXXXX`) | ✅ Done | `937e98f` |
+| Phase 7 | LRU persist LFS migration (`/.mie_lru.bin`) | ✅ Done | `d4ae366` |
+| Phase 8 | Notification system (vib_motor, DnD/QuietHours, LFS persist) | ✅ Done | `5a0a392` |
+| Phase 9 | Soft RTC (wall_clock UTC+TZ, GNSS sync toggle, SysDiag time page) | ✅ Done | — |
+| Phase 9b | UTC unix-second DM timestamps (epoch in dm_store, HH:MM in UI) | ✅ Done | `0f3c5d4` |
+| Phase 4.3 | HW Diag charge-control page (EN_CHG/HIZ/WD/SYSRESET) | ✅ Done | — |
+
+---
+
+## B-cut Detail
+
+| Cut | Keys added | Commit |
+|-----|-----------|--------|
+| B2 | `LORA_REGION`, `LORA_TX_POWER`, `LORA_HOP_LIMIT` | `ed6fa3ee5` (sub) |
+| B3-P1 | 30 Device/LoRa/Position/Display extras | `4f9e7d8` / `582c213` / `7e950cd` |
+| B3-P2 | 14 Power/Security/Owner/Channel-module-on-primary | `b962573` |
+| B3-P3 | 14 ModuleConfig (Telemetry/NeighborInfo/RangeTest) | `d637bf5` / `f2e5149` |
+| B3-P4 | 15 DetectionSensor/CannedMessage/AmbientLighting/Paxcounter | `5c45c69` |
+
+---
+
+## SWD Test Coverage
+
+| Script | Phase | Last result |
+|--------|-------|------------|
+| `test_l1_notif.py` | Phase 8 | 9/9 PASS |
+| `test_l1_draft_lfs.py` | Phase 6 | 9/9 PASS |
+| `test_l1_lru_lfs.py` | Phase 7 | 8/8 PASS, loads=1 ✓ |
+| `test_l1_hwdiag_chgctrl.py` | Phase 4.3 | 9/9 PASS |
+| `test_ipc_config.sh` | B3 | PASS (all 4 phases) |
+
+**Gaps** (scheduled for Session 2 of the current plan):
+- Phase 9 RTC harness (`test_l1_rtc.py`) — missing
+- Phase 8 notification stress (`test_l1_notif_stress.py`) — missing
+- Phase 9b DM timestamp (`test_l1_dm_timestamp.py`) — missing
+- Master runner + report generator (`run_l1_suite.sh`) — missing
+
+---
+
+## Resolved P-x Bugs
+
+| ID | Summary | Fix |
+|----|---------|-----|
+| P2-2 | Core 0 FreeRTOS SMP → HardFault | `configNUMBER_OF_CORES=1` + patch_arduinopico.py |
+| P2-10 | Graceful reboot via RebootNotifier + tud_disconnect | M2 |
+| P2-11 | Flash write HardFault (XIP off + interrupt + Core 1 running) | M2 wrap + core park |
+| P2-12 | detachInterrupt ISR-unsafe → CoreMutex malloc panic | M2 |
+| P2-13 | XIP cache disabled since boot → 16× throughput gap | Cache re-enable at boot |
+| P2-14 | Sensor bus I2C baudrate incorrect | M3.4.5a fix |
+| P2-15 | PSRAM MAX_SELECT=0 → 93.75% read error | APS6404L tCEM fix |
+| P2-16 | Flash @75 MHz transient ~1e-5 error rate | CLKDIV=2 (37.5 MHz) |
+| P2-17 | IPC byte bridge mid-frame truncate | yield-until-full backpressure |
+| P2-18 | Meshtastic perhapsSetRTC clobbers wall_clock | submodule patch |
+| P2-19 | PhoneAPI LOG_DEBUG clobbers txBuf after encode | submodule patch (LOG before encode) |
+| P2-20 | c1_ready race: Core 0 flash op before Core 1 ready | defer Core 1 launch to vApplicationIdleHook |
+| P0-1 | cascade encoder wrote packet.id as varint (should FIXED32) | nanopb field tag fix |
+| P0-2 | Intermittent HardFault | 64-word stack snapshot infra ready; not yet reproduced |
+| P0-3.1/3.3 | Dual-session race (was actually hardcoded my_node_num) | removed hardcode |
+| G-4 | poll_low_batt false-positive latch on no-battery boards | fixed 2026-04-30 `7852fe6` |
+| P3-5 | MDBL v2 dict collision with v4 build | v2 retired; MIE4 v4 only |
+
+---
+
+## Build Quick Reference
+
+```sh
+# Core 1 only
+bash scripts/build_and_flash.sh --core1
+
+# Both cores
+bash scripts/build_and_flash.sh
+
+# MIE host tests (Windows)
+cmake -S firmware/mie -B build/mie-host -G "Visual Studio 16 2019" -A x64
+cmake --build build/mie-host --config Debug --target RUN_TESTS
+```

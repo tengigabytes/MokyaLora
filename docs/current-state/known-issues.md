@@ -1,0 +1,63 @@
+# Known Issues
+
+Last updated: 2026-05-01.
+Active bugs and limitations that are not yet fixed.
+
+---
+
+## P0 — Critical (blocks core functionality)
+
+| ID | Summary | Affected component | Workaround | Tracking |
+|----|---------|-------------------|-----------|---------|
+| P0-2 | Intermittent HardFault (not yet reproduced under stress) | Core 1 FreeRTOS scheduler? | 64-word stack snapshot infra in place; wait for natural trigger | `project_p0_2_pending.md` |
+
+---
+
+## P1 — High (degrades usability)
+
+| ID | Summary | Affected component | Workaround | Path to fix |
+|----|---------|-------------------|-----------|------------|
+| H-10 | Power button (GPIO 33) not driven | SOS Z-1/Z-2/Z-3 blocked | N/A — SOS entirely blocked | Implement GPIO 33 driver |
+| H-5 | BQ27441 cold-boot I2C NACK (~20% of boots) | fuel_gauge_task | 500 ms retry loop | Investigate GPOUT pull-up; deferred to Rev B |
+| P1.6.1 | MIE LRU: long-passage warm lift flat (kCap=128 insufficient) | ime_logic, LruCache | N/A | Increase kCap or implement bi-gram ranking |
+
+---
+
+## P2 — Medium (quality / completeness)
+
+| ID | Summary | Affected component | Notes |
+|----|---------|-------------------|-------|
+| H-9 | Both I2C buses share i2c1 on Rev A (GPIO mod-4 constraint) | All I2C drivers | Time-mux mutex in place; Rev B fix planned |
+| H-11 | DORMANT wake-up not validated | power_task | System uses SLEEP only; DORMANT deferred |
+| — | TZ auto-detection missing (wall_clock TZ must be set manually) | wall_clock | Manual set via SysDiag time page |
+| — | GNSS-based RTC sync not automatic (manual toggle only) | wall_clock, gps_task | Planned for Phase 9c when GNSS outdoor fix available |
+| — | B3-P4 ModuleConfig 15 keys not end-to-end tested | settings_view, ipc_config_handler | Functional path exists; SWD regression missing |
+| — | cascade FR_TAG_MODULE_CONFIG walk-down deferred | phoneapi_decode | Falls back to IPC GET path; 4 ModuleConfig groups affected |
+
+---
+
+## P3 — Low (polish / future)
+
+| ID | Summary | Notes |
+|----|---------|-------|
+| — | Audio code not removed (NAU8315 mic/speaker deferred) | Deferred to Rev C or removal; no active code paths |
+| — | USB VID/PID not applied | Required before any production run |
+| — | FPC connector fit issue (Rev A mechanical) | Rev B mechanical revision planned |
+| — | RF performance outdoor measurement not done | GNSS TTFF outdoor also unmeasured |
+| — | 64+64 KB unused flash partitions (legacy raw flash for LRU + draft) | Post-LFS-migration cleanup; low urgency |
+| — | Watchdog postmortem 256 B buffer size not formally verified | `project_postmortem_capture.md`; appears sufficient in practice |
+
+---
+
+## DONE-but-untested
+
+Items that are implemented but lack a full end-to-end hardware regression:
+
+| Item | What's missing | Session planned |
+|------|---------------|----------------|
+| Phase 9 RTC cross-reboot persist | `test_l1_rtc.py` | Session 2 |
+| Phase 8 notification eviction (slot-full, SOS bypass) | `test_l1_notif_stress.py` | Session 2 |
+| Phase 9b DM timestamp after boot | `test_l1_dm_timestamp.py` | Session 2 |
+| Phase 1.6.1 LRU full corpus regression | All user*.txt passages | MIE test suite (future) |
+| Phase 4.3 chgctrl end-to-end with real battery | Requires BQ27441 cold-boot fix | After H-5 resolved |
+| Phase 5 (LFS persist) 30-second DM soak on Rev A | 360-message live test | Session 4 (#61) |
