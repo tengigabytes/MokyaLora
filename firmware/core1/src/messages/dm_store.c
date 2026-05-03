@@ -67,6 +67,33 @@ static volatile uint32_t s_change_seq;
  * dm_store_pop_dirty under the mutex. */
 static volatile uint32_t s_dirty_mask;
 
+/* SWD-readable mirror of the peer table (PSRAM is write-back cached so
+ * SWD reads of s_peers can be stale). Updated under the mutex on every
+ * mutation. 8 bytes per slot × 8 slots = 64 B in SRAM. */
+typedef struct {
+    uint32_t peer_node_id;   /* 0 = slot empty */
+    uint8_t  unread;
+    uint8_t  count;
+    uint8_t  in_use;
+    uint8_t  pad;
+} dm_swd_peer_t;
+volatile uint8_t       g_dm_store_swd_count __attribute__((used));
+volatile dm_swd_peer_t g_dm_store_swd_peers[DM_STORE_PEER_CAP] __attribute__((used));
+
+static void update_swd_mirror_unlocked(void)
+{
+    uint8_t n = 0;
+    for (int i = 0; i < (int)DM_STORE_PEER_CAP; ++i) {
+        if (s_peers[i].in_use) n++;
+        g_dm_store_swd_peers[i].peer_node_id    = s_peers[i].in_use ? s_peers[i].peer_node_id : 0u;
+        g_dm_store_swd_peers[i].unread          = s_peers[i].unread;
+        g_dm_store_swd_peers[i].count           = s_peers[i].count;
+        g_dm_store_swd_peers[i].in_use          = s_peers[i].in_use ? 1u : 0u;
+        g_dm_store_swd_peers[i].pad             = 0u;
+    }
+    g_dm_store_swd_count = n;
+}
+
 static inline void mark_dirty_unlocked(int slot_idx)
 {
     if (slot_idx >= 0 && slot_idx < (int)DM_STORE_PEER_CAP) {
@@ -77,6 +104,9 @@ static inline void mark_dirty_unlocked(int slot_idx)
 static inline void bump_change_seq(void)
 {
     __atomic_add_fetch(&s_change_seq, 1u, __ATOMIC_RELEASE);
+    /* All bump_change_seq callers are inside the mutex region (or in
+     * single-task init paths), so this is safe without retaking. */
+    update_swd_mirror_unlocked();
 }
 
 /* ── Locking helpers ─────────────────────────────────────────────────── */
@@ -293,6 +323,24 @@ void dm_store_update_ack(uint32_t packet_id, dm_ack_state_t state)
           (unsigned long)packet_id, (unsigned)state, (unsigned)matches,
           (unsigned long)matched_peer, (unsigned)changed);
     if (changed) bump_change_seq();
+}
+
+bool dm_store_clear_peer(uint32_t peer_node_id)
+{
+    if (peer_node_id == 0u) return false;
+    if (!lock()) return false;
+    int idx = find_peer_unlocked(peer_node_id);
+    if (idx < 0) {
+        unlock();
+        return false;
+    }
+    memset(&s_peers[idx], 0, sizeof(s_peers[idx]));
+    /* Drop the dirty bit too — no need to flush an empty slot back. */
+    s_dirty_mask &= ~(1u << idx);
+    unlock();
+    bump_change_seq();
+    TRACE("dm", "clear_peer", "peer=%lu", (unsigned long)peer_node_id);
+    return true;
 }
 
 uint32_t dm_store_peer_count(void)

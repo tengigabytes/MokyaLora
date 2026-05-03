@@ -87,6 +87,17 @@ volatile uint32_t g_dm_query_request  __attribute__((used)) = 0u;
 volatile uint32_t g_dm_query_done     __attribute__((used)) = 0u;
 volatile uint8_t  g_dm_query_ok       __attribute__((used)) = 0u;
 
+/* SWD-driven peer wipe — clears one peer from dm_store + deletes its
+ * LFS file so the entry doesn't reload after reboot. Set
+ * g_dm_clear_peer_request to a non-zero peer id, then bump
+ * g_dm_clear_peer_seq. bridge_task picks it up via
+ * dm_persist_poll_swd_triggers and writes back g_dm_clear_peer_done =
+ * seq when finished. g_dm_clear_peer_ok reflects the dm_store match. */
+volatile uint32_t g_dm_clear_peer_request __attribute__((used)) = 0u;
+volatile uint32_t g_dm_clear_peer_seq     __attribute__((used)) = 0u;
+volatile uint32_t g_dm_clear_peer_done    __attribute__((used)) = 0u;
+volatile uint8_t  g_dm_clear_peer_ok      __attribute__((used)) = 0u;
+
 /* Byte-coherent SWD diag of the last successfully-loaded peer's
  * OLDEST message (i.e. ring index 0).  Lives in regular .bss because
  * peer_slot_t storage is in PSRAM which isn't SWD-coherent without
@@ -190,6 +201,14 @@ bool dm_persist_save_peer(uint32_t peer_node_id)
     TRACE("dm_p", "saved", "peer=%lu count=%u",
           (unsigned long)peer_node_id, (unsigned)s_record.count);
     return true;
+}
+
+bool dm_persist_delete_peer(uint32_t peer_node_id)
+{
+    if (!c1_storage_is_mounted() || peer_node_id == 0u) return false;
+    char path[DM_PERSIST_PATH_MAX];
+    format_path(path, sizeof(path), peer_node_id);
+    return c1_storage_unlink(path);
 }
 
 uint32_t dm_persist_flush_now(void)
@@ -412,6 +431,21 @@ void dm_persist_poll_swd_triggers(void)
             }
             g_dm_query_ok   = ok ? 1u : 0u;
             g_dm_query_done = req;
+        }
+    }
+    /* Peer wipe — clears RAM slot + deletes LFS file so the entry doesn't
+     * reload after reboot. Keyed off g_dm_clear_peer_seq so an idempotent
+     * SWD writer can re-issue without seq juggling. */
+    {
+        uint32_t seq = g_dm_clear_peer_seq;
+        if (seq != g_dm_clear_peer_done) {
+            uint32_t peer = g_dm_clear_peer_request;
+            bool cleared = dm_store_clear_peer(peer);
+            (void)dm_persist_delete_peer(peer);
+            g_dm_clear_peer_ok   = cleared ? 1u : 0u;
+            g_dm_clear_peer_done = seq;
+            TRACE("dm_p", "clear_peer", "peer=%lu ok=%u",
+                  (unsigned long)peer, (unsigned)cleared);
         }
     }
 }

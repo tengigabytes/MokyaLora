@@ -110,6 +110,13 @@ void dm_store_ingest_outbound(uint32_t  to_node_id,
  * message with this packet_id. */
 void dm_store_update_ack(uint32_t packet_id, dm_ack_state_t state);
 
+/* Clear all messages for a peer and free its slot. Bumps change_seq +
+ * SWD mirror so UI repaints. Does NOT touch on-disk persistence —
+ * caller pairs this with dm_persist_delete_peer to remove the LFS file
+ * (otherwise the next boot will reload the stale entry). Returns true
+ * iff a matching slot was found and cleared. */
+bool dm_store_clear_peer(uint32_t peer_node_id);
+
 /* Peer enumeration ordered most-recent-activity first. */
 uint32_t dm_store_peer_count(void);
 bool     dm_store_peer_at(uint32_t index, dm_peer_summary_t *out);

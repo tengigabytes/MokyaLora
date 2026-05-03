@@ -70,6 +70,10 @@ uint32_t dm_persist_flush_now(void);
  * success. Returns true on success. */
 bool dm_persist_save_peer(uint32_t peer_node_id);
 
+/* Delete one peer's on-disk record. Pair with dm_store_clear_peer to
+ * remove a peer entirely so it doesn't reload after reboot. */
+bool dm_persist_delete_peer(uint32_t peer_node_id);
+
 /* Walk "/" via lfs_dir_open, read each /.dm_* file, restore into
  * dm_store. Returns the number of peers loaded. Called by
  * dm_store_init() on the c1_storage-mounted path. */

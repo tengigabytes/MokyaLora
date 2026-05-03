@@ -15,6 +15,7 @@
 #include "FreeRTOS.h"
 #include "task.h"
 
+#include "global/hint_bar.h"
 #include "global/ui_theme.h"
 #include "key_event.h"
 #include "mie/keycode.h"
@@ -69,11 +70,29 @@ static sys_page_def_t s_pages[SYS_PAGE_COUNT] = {
 
 /* ── View state ───────────────────────────────────────────────────── */
 
+typedef enum {
+    SYS_DIAG_MODE_MENU = 0,    /* page picker — DPad select, OK enter, BACK exit */
+    SYS_DIAG_MODE_PAGE,        /* page is active — page owns all keys except BACK */
+} sys_diag_mode_t;
+
+/* Same 3-col grid idiom as hw_diag_view + launcher_view. With only 4
+ * entries the bottom-right 2 cells are always empty (visually dim). */
+#define SYS_MENU_COLS    3
+#define SYS_MENU_ROWS    2
+#define SYS_MENU_CELLS   (SYS_MENU_COLS * SYS_MENU_ROWS)
+
 typedef struct {
     lv_obj_t  *bg;
     lv_obj_t  *title_lbl;
     lv_obj_t  *content_root;
+    /* Menu-mode widgets (NULL when mode == PAGE) */
+    lv_obj_t  *menu_cells[SYS_MENU_CELLS];
+    lv_obj_t  *menu_lbls[SYS_MENU_CELLS];
+    uint8_t    menu_row;
+    uint8_t    menu_col;
+    /* Page-mode state */
     sys_page_t cur_page;
+    sys_diag_mode_t mode;
 } sys_diag_state_t;
 
 static sys_diag_state_t s __attribute__((section(".psram_bss")));
@@ -108,32 +127,120 @@ static lv_obj_t *mk_label(lv_obj_t *parent, int x, int y)
     return lbl;
 }
 
-static void update_title(void)
-{
-    if (s.title_lbl == NULL) return;
-    char buf[64];
-    snprintf(buf, sizeof(buf), "[系統診斷] ◀ %u/%u %s ▶",
-             (unsigned)(s.cur_page + 1u),
-             (unsigned)SYS_PAGE_COUNT,
-             s_pages[s.cur_page].name);
-    lv_label_set_text(s.title_lbl, buf);
-}
-
 static void clear_content(void)
 {
     if (s.content_root == NULL) return;
     lv_obj_clean(s.content_root);
+    for (int i = 0; i < SYS_MENU_CELLS; i++) {
+        s.menu_cells[i] = NULL;
+        s.menu_lbls[i]  = NULL;
+    }
 }
 
-static void switch_page(sys_page_t to)
+/* ── Menu mode ────────────────────────────────────────────────────── */
+
+static inline int sys_menu_idx_at(int row, int col) { return row * SYS_MENU_COLS + col; }
+
+static void paint_cell(int row, int col)
+{
+    int idx = sys_menu_idx_at(row, col);
+    lv_obj_t *cell = s.menu_cells[idx];
+    lv_obj_t *lbl  = s.menu_lbls[idx];
+    if (!cell || !lbl) return;
+    bool focus = (row == (int)s.menu_row && col == (int)s.menu_col);
+    bool empty = (idx >= (int)SYS_PAGE_COUNT);
+    lv_label_set_text(lbl, empty ? "" : s_pages[idx].name);
+    lv_obj_set_style_text_color(lbl,
+        empty ? ui_color(UI_COLOR_TEXT_SECONDARY)
+              : ui_color(UI_COLOR_TEXT_PRIMARY), 0);
+    lv_obj_set_style_border_color(cell,
+        focus ? ui_color(UI_COLOR_ACCENT_FOCUS)
+              : ui_color(UI_COLOR_BORDER_NORMAL), 0);
+    lv_obj_set_style_border_width(cell, focus ? 2 : 1, 0);
+}
+
+static void paint_all_cells(void)
+{
+    for (int r = 0; r < SYS_MENU_ROWS; r++) {
+        for (int c = 0; c < SYS_MENU_COLS; c++) paint_cell(r, c);
+    }
+}
+
+static void enter_menu(void)
+{
+    if (s.content_root == NULL) return;
+    clear_content();
+    if (s.title_lbl != NULL) {
+        lv_label_set_text(s.title_lbl, "[系統診斷]");
+    }
+    if (s.cur_page >= SYS_PAGE_COUNT) s.cur_page = 0;
+    s.menu_row = (uint8_t)((int)s.cur_page / SYS_MENU_COLS);
+    s.menu_col = (uint8_t)((int)s.cur_page % SYS_MENU_COLS);
+
+    const int TW = 104, TH = 36, GX = 4, GY = 4;
+    const int X0 = 0,   Y0 = 4;
+    for (int r = 0; r < SYS_MENU_ROWS; r++) {
+        for (int c = 0; c < SYS_MENU_COLS; c++) {
+            int idx = sys_menu_idx_at(r, c);
+            lv_obj_t *cell = lv_obj_create(s.content_root);
+            lv_obj_set_pos(cell, X0 + c * (TW + GX), Y0 + r * (TH + GY));
+            lv_obj_set_size(cell, TW, TH);
+            lv_obj_set_style_bg_color(cell, ui_color(UI_COLOR_BG_SECONDARY), 0);
+            lv_obj_set_style_bg_opa(cell, LV_OPA_COVER, 0);
+            lv_obj_set_style_radius(cell, 4, 0);
+            lv_obj_set_style_pad_all(cell, 0, 0);
+            lv_obj_clear_flag(cell, LV_OBJ_FLAG_SCROLLABLE);
+
+            lv_obj_t *lbl = lv_label_create(cell);
+            lv_obj_set_style_text_font(lbl, ui_font_sm16(), 0);
+            lv_label_set_long_mode(lbl, LV_LABEL_LONG_CLIP);
+            lv_obj_align(lbl, LV_ALIGN_CENTER, 0, 0);
+
+            s.menu_cells[idx] = cell;
+            s.menu_lbls[idx]  = lbl;
+        }
+    }
+    s.mode = SYS_DIAG_MODE_MENU;
+    paint_all_cells();
+    hint_bar_set("↑↓←→ 選頁", "OK 進入", "BACK 返回");
+}
+
+static void menu_move(int drow, int dcol)
+{
+    int nr = (int)s.menu_row + drow;
+    int nc = (int)s.menu_col + dcol;
+    if (nr < 0 || nr >= SYS_MENU_ROWS) return;
+    if (nc < 0 || nc >= SYS_MENU_COLS) return;
+    int old_r = s.menu_row, old_c = s.menu_col;
+    s.menu_row = (uint8_t)nr;
+    s.menu_col = (uint8_t)nc;
+    s.cur_page = (sys_page_t)sys_menu_idx_at(nr, nc);
+    paint_cell(old_r, old_c);
+    paint_cell(nr, nc);
+}
+
+/* ── Page mode ────────────────────────────────────────────────────── */
+
+static void enter_page(sys_page_t to)
 {
     if (to >= SYS_PAGE_COUNT) return;
-    if (s_pages[s.cur_page].leave) s_pages[s.cur_page].leave();
     clear_content();
     s.cur_page = to;
     g_sys_diag_status = (g_sys_diag_status & 0xFFFFFF00u) | (uint32_t)to;
-    update_title();
+    s.mode = SYS_DIAG_MODE_PAGE;
+    if (s.title_lbl != NULL) {
+        char buf[64];
+        snprintf(buf, sizeof(buf), "[系統診斷] %s", s_pages[to].name);
+        lv_label_set_text(s.title_lbl, buf);
+    }
     if (s_pages[s.cur_page].enter) s_pages[s.cur_page].enter(s.content_root);
+    hint_bar_set(NULL, "OK 操作", "BACK 返回");
+}
+
+static void leave_page_to_menu(void)
+{
+    if (s_pages[s.cur_page].leave) s_pages[s.cur_page].leave();
+    enter_menu();
 }
 
 /* ── Lifecycle ────────────────────────────────────────────────────── */
@@ -165,34 +272,45 @@ static void create(lv_obj_t *panel)
 
     s.cur_page = SYS_PAGE_RESOURCES;
     g_sys_diag_status = (g_sys_diag_status & 0xFFFFFF00u) | (uint32_t)s.cur_page;
-    update_title();
-    if (s_pages[s.cur_page].enter) s_pages[s.cur_page].enter(s.content_root);
+    enter_menu();
 }
 
 static void destroy(void)
 {
-    if (s_pages[s.cur_page].leave) s_pages[s.cur_page].leave();
+    if (s.mode == SYS_DIAG_MODE_PAGE && s_pages[s.cur_page].leave) {
+        s_pages[s.cur_page].leave();
+    }
     memset(&s, 0, sizeof(s));
 }
 
 static void apply(const key_event_t *ev)
 {
     if (!ev->pressed) return;
-    switch (ev->keycode) {
-        case MOKYA_KEY_LEFT:
-            switch_page((sys_page_t)((s.cur_page + SYS_PAGE_COUNT - 1u) % SYS_PAGE_COUNT));
-            break;
-        case MOKYA_KEY_RIGHT:
-            switch_page((sys_page_t)((s.cur_page + 1u) % SYS_PAGE_COUNT));
-            break;
-        default:
-            if (s_pages[s.cur_page].apply) s_pages[s.cur_page].apply(ev);
-            break;
+    if (s.mode == SYS_DIAG_MODE_MENU) {
+        switch (ev->keycode) {
+            case MOKYA_KEY_UP:    menu_move(-1,  0); break;
+            case MOKYA_KEY_DOWN:  menu_move(+1,  0); break;
+            case MOKYA_KEY_LEFT:  menu_move( 0, -1); break;
+            case MOKYA_KEY_RIGHT: menu_move( 0, +1); break;
+            case MOKYA_KEY_OK:
+                if ((int)s.cur_page < (int)SYS_PAGE_COUNT) enter_page(s.cur_page);
+                break;
+            case MOKYA_KEY_BACK:  view_router_navigate(VIEW_ID_BOOT_HOME); break;
+            default: break;
+        }
+        return;
     }
+    /* PAGE mode — BACK pops to menu, everything else goes to the page. */
+    if (ev->keycode == MOKYA_KEY_BACK) {
+        leave_page_to_menu();
+        return;
+    }
+    if (s_pages[s.cur_page].apply) s_pages[s.cur_page].apply(ev);
 }
 
 static void refresh(void)
 {
+    if (s.mode != SYS_DIAG_MODE_PAGE) return;
     if (s_pages[s.cur_page].refresh) s_pages[s.cur_page].refresh();
 }
 
@@ -204,7 +322,7 @@ static const view_descriptor_t SYS_DIAG_DESC = {
     .apply   = apply,
     .refresh = refresh,
     .flags   = 0,
-    .hints   = { "◀▶ 切換頁", "OK 互動", "BACK 返回" },
+    .hints   = { "↑↓←→ 選頁", "OK 進入", "BACK 返回" },
 };
 
 const view_descriptor_t *sys_diag_view_descriptor(void)
@@ -748,7 +866,7 @@ static void time_render(void)
     }
     if (s_time.hint_lbl != NULL) {
         lv_label_set_text(s_time.hint_lbl,
-                          "↑/↓ 移動  OK +1/切換/套用");
+                          "↑/↓ 移動  ←/→ 增減  OK 切換/套用");
     }
 }
 
@@ -788,6 +906,73 @@ static void time_leave(void)
     memset(&s_time, 0, sizeof(s_time));
 }
 
+/* Bump the field on the current row by `step` (+1 or −1), with wrap.
+ * Returns true if any value actually changed. Numeric-only rows;
+ * GNSS / APPLY rows ignore step. */
+static bool time_adjust(int step)
+{
+    if (step == 0) return false;
+    switch (s_time.cur_row) {
+        case TIME_ROW_YEAR: {
+            /* 2024..2099 wrap. */
+            int v = (int)s_time.year + step;
+            if (v < 2024) v = 2099;
+            if (v > 2099) v = 2024;
+            s_time.year = (uint16_t)v;
+            uint8_t mx = days_in_month(s_time.year, s_time.month);
+            if (s_time.day > mx) s_time.day = mx;
+            return true;
+        }
+        case TIME_ROW_MONTH: {
+            int v = (int)s_time.month + step;
+            if (v < 1) v = 12;
+            if (v > 12) v = 1;
+            s_time.month = (uint8_t)v;
+            uint8_t mx = days_in_month(s_time.year, s_time.month);
+            if (s_time.day > mx) s_time.day = mx;
+            return true;
+        }
+        case TIME_ROW_DAY: {
+            uint8_t mx = days_in_month(s_time.year, s_time.month);
+            int v = (int)s_time.day + step;
+            if (v < 1) v = mx;
+            if (v > mx) v = 1;
+            s_time.day = (uint8_t)v;
+            return true;
+        }
+        case TIME_ROW_HOUR: {
+            int v = (int)s_time.hour + step;
+            if (v < 0) v = 23;
+            if (v > 23) v = 0;
+            s_time.hour = (uint8_t)v;
+            return true;
+        }
+        case TIME_ROW_MIN: {
+            int v = (int)s_time.minute + step;
+            if (v < 0) v = 59;
+            if (v > 59) v = 0;
+            s_time.minute = (uint8_t)v;
+            return true;
+        }
+        case TIME_ROW_SEC: {
+            int v = (int)s_time.second + step;
+            if (v < 0) v = 59;
+            if (v > 59) v = 0;
+            s_time.second = (uint8_t)v;
+            return true;
+        }
+        case TIME_ROW_TZ: {
+            /* 30-min step, -12:00 .. +14:00 wrap. */
+            int v = (int)s_time.tz_offset_min + step * 30;
+            if (v > 840)  v = -720;
+            if (v < -720) v = 840;
+            s_time.tz_offset_min = (int16_t)v;
+            return true;
+        }
+        default: return false;
+    }
+}
+
 static void time_apply(const key_event_t *ev)
 {
     if (!ev->pressed) return;
@@ -801,46 +986,14 @@ static void time_apply(const key_event_t *ev)
                 s_time.cur_row++; changed = true;
             }
             break;
+        case MOKYA_KEY_LEFT:
+            changed = time_adjust(-1);
+            break;
+        case MOKYA_KEY_RIGHT:
+            changed = time_adjust(+1);
+            break;
         case MOKYA_KEY_OK:
             switch (s_time.cur_row) {
-                case TIME_ROW_YEAR:
-                    /* 2024..2099 wrap. */
-                    s_time.year++;
-                    if (s_time.year < 2024 || s_time.year > 2099) s_time.year = 2024;
-                    if (s_time.day > days_in_month(s_time.year, s_time.month))
-                        s_time.day = days_in_month(s_time.year, s_time.month);
-                    changed = true;
-                    break;
-                case TIME_ROW_MONTH:
-                    s_time.month = (uint8_t)((s_time.month % 12u) + 1u);
-                    if (s_time.day > days_in_month(s_time.year, s_time.month))
-                        s_time.day = days_in_month(s_time.year, s_time.month);
-                    changed = true;
-                    break;
-                case TIME_ROW_DAY: {
-                    uint8_t mx = days_in_month(s_time.year, s_time.month);
-                    s_time.day = (uint8_t)((s_time.day % mx) + 1u);
-                    changed = true;
-                    break;
-                }
-                case TIME_ROW_HOUR:
-                    s_time.hour = (uint8_t)((s_time.hour + 1u) % 24u);
-                    changed = true;
-                    break;
-                case TIME_ROW_MIN:
-                    s_time.minute = (uint8_t)((s_time.minute + 1u) % 60u);
-                    changed = true;
-                    break;
-                case TIME_ROW_SEC:
-                    s_time.second = (uint8_t)((s_time.second + 1u) % 60u);
-                    changed = true;
-                    break;
-                case TIME_ROW_TZ:
-                    /* 30-min step, -12:00 .. +14:00 wrap. */
-                    s_time.tz_offset_min += 30;
-                    if (s_time.tz_offset_min > 840) s_time.tz_offset_min = -720;
-                    changed = true;
-                    break;
                 case TIME_ROW_GNSS:
                     s_time.gnss_sync = s_time.gnss_sync ? 0u : 1u;
                     changed = true;

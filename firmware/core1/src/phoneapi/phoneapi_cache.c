@@ -69,6 +69,24 @@ static struct {
 
 static SemaphoreHandle_t s_lock = NULL;
 
+/* SWD-readable mirror of the nodedb (PSRAM is write-back cached, SWD
+ * reads of s_cache.nodes can be stale). 32 slots × 4 B + 1 B count =
+ * 129 B in SRAM. Updated under cache_lock on every node mutation /
+ * phase commit. */
+volatile uint8_t  g_phoneapi_swd_node_count __attribute__((used));
+volatile uint32_t g_phoneapi_swd_node_ids[PHONEAPI_NODES_CAP] __attribute__((used));
+
+static void update_swd_node_mirror_unlocked(void)
+{
+    uint8_t n = 0;
+    for (size_t i = 0; i < PHONEAPI_NODES_CAP; i++) {
+        bool used = s_cache.nodes[i].in_use;
+        g_phoneapi_swd_node_ids[i] = used ? s_cache.nodes[i].num : 0u;
+        if (used) n++;
+    }
+    g_phoneapi_swd_node_count = n;
+}
+
 /* SWD debug shadow — fixed-layout scratch that mirrors validity flags
  * and a few representative field values from s_cache. Updated inside
  * each set_config_*. Easy to read via mem32 without needing struct
@@ -177,6 +195,7 @@ void phoneapi_cache_commit(uint32_t complete_id)
     s_cache.committed_seq++;
     s_cache.change_seq++;
     s_cache.config_complete = true;
+    update_swd_node_mirror_unlocked();
     cache_unlock();
 }
 
@@ -254,6 +273,7 @@ void phoneapi_cache_upsert_node(const phoneapi_node_t *node)
     s_cache.nodes[slot].in_use    = true;
     s_cache.nodes[slot].phase_seq = s_cache.current_phase_seq;
     s_cache.change_seq++;
+    update_swd_node_mirror_unlocked();
     cache_unlock();
 }
 

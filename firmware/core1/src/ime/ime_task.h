@@ -46,6 +46,15 @@ extern "C" {
  * caller may panic or retry. */
 bool ime_task_start(const mie_dict_pointers_t *dict, UBaseType_t priority);
 
+/* When idle, ime_task still drains the key queue but skips process_key
+ * + the dirty-counter bump. Used by raw-key diagnostic views (e.g. the
+ * keypad-test modal) so letter keypresses don't get chewed on by the
+ * IME pipeline at higher task priority — that starves the lower-pri
+ * LVGL renderer and makes the visual press feedback lag by hundreds
+ * of ms. tick() still fires so any time-based commit logic stays
+ * coherent across the diagnostic session. Safe to call from any task. */
+void ime_task_set_idle(bool idle);
+
 /* ── LVGL read-side API ───────────────────────────────────────────── */
 
 /* Dirty counter: LVGL polls this in its refresh tick; re-renders

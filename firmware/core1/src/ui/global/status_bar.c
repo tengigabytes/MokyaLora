@@ -32,6 +32,7 @@
 #include "bq25622.h"
 #include "teseo_liv3fl.h"
 #include "phoneapi_cache.h"
+#include "wall_clock.h"
 
 /* ── State ───────────────────────────────────────────────────────────── */
 
@@ -135,14 +136,22 @@ void status_bar_init(lv_obj_t *screen)
 
 static void refresh_time(void)
 {
-    /* No RTC on Rev A — show uptime HH:MM as a sane placeholder until
-     * a wall-clock source is wired (e.g. Meshtastic admin set_time).  */
-    uint32_t s_total = (uint32_t)(xTaskGetTickCount() * portTICK_PERIOD_MS / 1000);
-    uint32_t hh = (s_total / 3600) % 100;
-    uint32_t mm = (s_total / 60) % 60;
+    /* Wall clock = soft-RTC ticks anchored to the last set_unix from
+     * SysDiag → Time / Meshtastic admin / GNSS sync. Falls back to
+     * uptime HH:MM when never synced so the cell never goes blank. */
     char buf[8];
-    snprintf(buf, sizeof(buf), "%02lu:%02lu",
-             (unsigned long)hh, (unsigned long)mm);
+    if (wall_clock_is_synced()) {
+        wall_clock_civil_t c;
+        wall_clock_unix_to_civil(wall_clock_now_local(), &c);
+        snprintf(buf, sizeof(buf), "%02u:%02u",
+                 (unsigned)c.hour, (unsigned)c.minute);
+    } else {
+        uint32_t s_total = (uint32_t)(xTaskGetTickCount() * portTICK_PERIOD_MS / 1000);
+        uint32_t hh = (s_total / 3600) % 100;
+        uint32_t mm = (s_total / 60) % 60;
+        snprintf(buf, sizeof(buf), "%02lu:%02lu",
+                 (unsigned long)hh, (unsigned long)mm);
+    }
     lv_label_set_text(s.time_lbl, buf);
 }
 

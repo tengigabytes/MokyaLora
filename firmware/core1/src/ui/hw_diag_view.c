@@ -1,13 +1,13 @@
 /* hw_diag_view.c — see hw_diag_view.h.
  *
- * Phase 2 skeleton: 8 placeholder pages, LEFT/RIGHT cycles. Per-page
- * widgets are built lazily by page_enter() and torn down by
- * page_leave() to keep the LVGL pool small (one page's widgets at a
- * time). The view-level create() builds only the title bar.
+ * Two-mode view: a top-level scrolling menu of pages, and per-page
+ * full-screen interactive content. ↑/↓ + OK on the menu pick a page;
+ * BACK from a page returns to the menu; BACK from the menu returns to
+ * the launcher. Pages own all four arrow keys (no parent stealing
+ * ◀/▶ for paging — that conflicted with per-page value adjust).
  *
- * Pages 3.1-4.3 plug their handlers into the s_pages[] table as they
- * land — until then, each page just renders its name + "TBD" so the
- * navigation works end-to-end from launcher → pages → BACK.
+ * Per-page widgets are built lazily by page_enter() and torn down by
+ * page_leave() to keep the LVGL pool small.
  *
  * SPDX-License-Identifier: Apache-2.0
  */
@@ -18,14 +18,15 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "global/hint_bar.h"
 #include "global/ui_theme.h"
+#include "ime_task.h"
 #include "key_event.h"
 #include "mie/keycode.h"
 #include "bq25622.h"
 #include "lsm6dsv16x.h"
 #include "lis2mdl.h"
 #include "lps22hh.h"
-#include "keypad_scan.h"
 #include "lm27965.h"
 #include "teseo_liv3fl.h"
 
@@ -64,9 +65,9 @@ static void charger_refresh(void);
 static void sensors_enter(lv_obj_t *root);
 static void sensors_leave(void);
 static void sensors_refresh(void);
-static void buttons_enter(lv_obj_t *root);
-static void buttons_leave(void);
-static void buttons_refresh(void);
+/* DIAG_PAGE_BUTTONS launches the existing physical-layout keypad view as
+ * a modal — see hw_diag_view.c apply() menu OK handler. No enter/leave
+ * hooks because the view never builds widgets in content_root. */
 static void tft_bl_enter(lv_obj_t *root);
 static void tft_bl_leave(void);
 static void tft_bl_apply(const key_event_t *ev);
@@ -138,8 +139,7 @@ static diag_page_def_t s_pages[DIAG_PAGE_COUNT] = {
                                 led_enter, led_leave, led_apply, led_refresh },
     [DIAG_PAGE_TFT_BL]      = { "TFT 背光",
                                 tft_bl_enter, tft_bl_leave, tft_bl_apply, tft_bl_refresh },
-    [DIAG_PAGE_BUTTONS]     = { "按鍵診斷",
-                                buttons_enter, buttons_leave, NULL, buttons_refresh },
+    [DIAG_PAGE_BUTTONS]     = { "按鍵診斷", NULL, NULL, NULL, NULL },
     [DIAG_PAGE_SENSORS]     = { "感測器",
                                 sensors_enter, sensors_leave, NULL, sensors_refresh },
     [DIAG_PAGE_CHARGER]     = { "充電器讀值",
@@ -154,12 +154,36 @@ static diag_page_def_t s_pages[DIAG_PAGE_COUNT] = {
 
 /* ── View state ───────────────────────────────────────────────────── */
 
+typedef enum {
+    HW_DIAG_MODE_MENU = 0,    /* page picker — ↑↓ select, OK enter, BACK exit */
+    HW_DIAG_MODE_PAGE,        /* page is active — page owns all arrows + OK */
+} hw_diag_mode_t;
+
+/* Menu layout: 3 cols × 5 rows = 15 cells (matches launcher's tile-grid
+ * idiom). With 14 entries the last cell (row 4 col 2) is always empty
+ * and visually dim; OK on the empty slot is a no-op. Cells are sized
+ * to fit the 320 × 204 content area:
+ *   TW = 104, GX = 4 → 3*104 + 2*4 = 320  → X0 = 0
+ *   TH = 36,  GY = 4 → 5*36  + 4*4 = 196  → Y0 = 4
+ * Cell width 104 px just covers the longest label "GNSS NMEA Cfg"
+ * (13 chars × 8 px in unifont ASCII). */
+#define MENU_COLS    3
+#define MENU_ROWS    5
+#define MENU_CELLS   (MENU_COLS * MENU_ROWS)
+
 typedef struct {
     lv_obj_t   *bg;
     lv_obj_t   *title_lbl;
     lv_obj_t   *content_root;
     lv_obj_t   *placeholder_lbl;   /* shown when active page has no enter() */
+    /* Menu-mode widgets (NULL when mode == PAGE) */
+    lv_obj_t   *menu_cells[MENU_CELLS];
+    lv_obj_t   *menu_lbls[MENU_CELLS];
+    uint8_t     menu_row;          /* focus row 0..MENU_ROWS-1 */
+    uint8_t     menu_col;          /* focus col 0..MENU_COLS-1 */
+    /* Page-mode state */
     diag_page_t cur_page;
+    hw_diag_mode_t mode;
 } hw_diag_state_t;
 
 /* PSRAM — same rationale as launcher_view (no SWD inspection, no
@@ -167,30 +191,23 @@ typedef struct {
 static hw_diag_state_t s __attribute__((section(".psram_bss")));
 
 /* SWD-readable mirror of cur_page. PSRAM s.cur_page isn't directly
- * coherent. Updated by switch_page() / create(). 1 byte. */
+ * coherent. Updated whenever a page is entered. 1 byte. */
 volatile uint8_t g_hw_diag_cur_page __attribute__((used)) = 0;
 
 /* ── Helpers ──────────────────────────────────────────────────────── */
-
-static void update_title(void)
-{
-    if (s.title_lbl == NULL) return;
-    char buf[64];
-    snprintf(buf, sizeof(buf), "[硬體診斷] ◀ %u/%u %s ▶",
-             (unsigned)(s.cur_page + 1u),
-             (unsigned)DIAG_PAGE_COUNT,
-             s_pages[s.cur_page].name);
-    lv_label_set_text(s.title_lbl, buf);
-}
 
 static void clear_content(void)
 {
     if (s.content_root == NULL) return;
     /* Destroy all widget children of content_root. View-owned widget
-     * pointers (placeholder_lbl etc.) are nulled by the leave handlers
-     * before this runs. */
+     * pointers (placeholder_lbl, menu_cells/lbls, per-page handles) must
+     * be nulled by the corresponding leave handler before this runs. */
     lv_obj_clean(s.content_root);
     s.placeholder_lbl = NULL;
+    for (int i = 0; i < MENU_CELLS; i++) {
+        s.menu_cells[i] = NULL;
+        s.menu_lbls[i]  = NULL;
+    }
 }
 
 static void show_placeholder(void)
@@ -204,19 +221,120 @@ static void show_placeholder(void)
     lv_obj_align(s.placeholder_lbl, LV_ALIGN_CENTER, 0, 0);
 }
 
-static void switch_page(diag_page_t to)
+/* ── Menu mode ────────────────────────────────────────────────────── */
+
+static inline int menu_idx_at(int row, int col) { return row * MENU_COLS + col; }
+
+static void paint_cell(int row, int col)
+{
+    int idx = menu_idx_at(row, col);
+    lv_obj_t *cell = s.menu_cells[idx];
+    lv_obj_t *lbl  = s.menu_lbls[idx];
+    if (!cell || !lbl) return;
+    bool focus    = (row == (int)s.menu_row && col == (int)s.menu_col);
+    bool empty    = (idx >= (int)DIAG_PAGE_COUNT);
+    lv_label_set_text(lbl, empty ? "" : s_pages[idx].name);
+    lv_obj_set_style_text_color(lbl,
+        empty ? ui_color(UI_COLOR_TEXT_SECONDARY)
+              : ui_color(UI_COLOR_TEXT_PRIMARY), 0);
+    lv_obj_set_style_border_color(cell,
+        focus ? ui_color(UI_COLOR_ACCENT_FOCUS)
+              : ui_color(UI_COLOR_BORDER_NORMAL), 0);
+    lv_obj_set_style_border_width(cell, focus ? 2 : 1, 0);
+}
+
+static void paint_all_cells(void)
+{
+    for (int r = 0; r < MENU_ROWS; r++) {
+        for (int c = 0; c < MENU_COLS; c++) paint_cell(r, c);
+    }
+}
+
+static void enter_menu(void)
+{
+    if (s.content_root == NULL) return;
+    clear_content();
+    if (s.title_lbl != NULL) {
+        lv_label_set_text(s.title_lbl, "[硬體診斷]");
+    }
+    /* Cursor lands on the last-visited page so the user can re-enter
+     * the same page with a single OK press. */
+    if (s.cur_page >= DIAG_PAGE_COUNT) s.cur_page = 0;
+    s.menu_row = (uint8_t)((int)s.cur_page / MENU_COLS);
+    s.menu_col = (uint8_t)((int)s.cur_page % MENU_COLS);
+
+    const int TW = 104, TH = 36, GX = 4, GY = 4;
+    const int X0 = 0,   Y0 = 4;
+    for (int r = 0; r < MENU_ROWS; r++) {
+        for (int c = 0; c < MENU_COLS; c++) {
+            int idx = menu_idx_at(r, c);
+            lv_obj_t *cell = lv_obj_create(s.content_root);
+            lv_obj_set_pos(cell, X0 + c * (TW + GX), Y0 + r * (TH + GY));
+            lv_obj_set_size(cell, TW, TH);
+            lv_obj_set_style_bg_color(cell, ui_color(UI_COLOR_BG_SECONDARY), 0);
+            lv_obj_set_style_bg_opa(cell, LV_OPA_COVER, 0);
+            lv_obj_set_style_radius(cell, 4, 0);
+            lv_obj_set_style_pad_all(cell, 0, 0);
+            lv_obj_clear_flag(cell, LV_OBJ_FLAG_SCROLLABLE);
+
+            lv_obj_t *lbl = lv_label_create(cell);
+            lv_obj_set_style_text_font(lbl, ui_font_sm16(), 0);
+            lv_label_set_long_mode(lbl, LV_LABEL_LONG_CLIP);
+            lv_obj_align(lbl, LV_ALIGN_CENTER, 0, 0);
+
+            s.menu_cells[idx] = cell;
+            s.menu_lbls[idx]  = lbl;
+        }
+    }
+    s.mode = HW_DIAG_MODE_MENU;
+    paint_all_cells();
+    hint_bar_set("↑↓←→ 選頁", "OK 進入", "BACK 返回");
+}
+
+static void menu_move(int drow, int dcol)
+{
+    int nr = (int)s.menu_row + drow;
+    int nc = (int)s.menu_col + dcol;
+    if (nr < 0 || nr >= MENU_ROWS) return;
+    if (nc < 0 || nc >= MENU_COLS) return;
+
+    int old_r = s.menu_row, old_c = s.menu_col;
+    s.menu_row = (uint8_t)nr;
+    s.menu_col = (uint8_t)nc;
+    s.cur_page = (diag_page_t)menu_idx_at(nr, nc);
+    /* Repaint just the two cells whose focus state changed. */
+    paint_cell(old_r, old_c);
+    paint_cell(nr, nc);
+}
+
+/* ── Page mode ────────────────────────────────────────────────────── */
+
+static void enter_page(diag_page_t to)
 {
     if (to >= DIAG_PAGE_COUNT) return;
-    if (s_pages[s.cur_page].leave) s_pages[s.cur_page].leave();
     clear_content();
     s.cur_page = to;
     g_hw_diag_cur_page = (uint8_t)to;
-    update_title();
+    s.mode = HW_DIAG_MODE_PAGE;
+    if (s.title_lbl != NULL) {
+        char buf[64];
+        snprintf(buf, sizeof(buf), "[硬體診斷] %s", s_pages[to].name);
+        lv_label_set_text(s.title_lbl, buf);
+    }
     if (s_pages[s.cur_page].enter) {
         s_pages[s.cur_page].enter(s.content_root);
     } else {
         show_placeholder();
     }
+    /* Pages may override hint_bar from their enter() if they want a
+     * page-specific text. Default reminds the user how to leave. */
+    hint_bar_set(NULL, "OK 操作", "BACK 返回");
+}
+
+static void leave_page_to_menu(void)
+{
+    if (s_pages[s.cur_page].leave) s_pages[s.cur_page].leave();
+    enter_menu();
 }
 
 /* ── Lifecycle ────────────────────────────────────────────────────── */
@@ -238,7 +356,8 @@ static void create(lv_obj_t *panel)
     lv_obj_set_style_pad_all(s.title_lbl, 0, 0);
     lv_label_set_long_mode(s.title_lbl, LV_LABEL_LONG_CLIP);
 
-    /* Content root: from y=20 to y=224, width 320. Pages render here. */
+    /* Content root: from y=20 to y=224, width 320. Menu rows or page
+     * widgets render here. */
     s.content_root = lv_obj_create(panel);
     lv_obj_set_pos(s.content_root, 0, 20);
     lv_obj_set_size(s.content_root, 320, 204);
@@ -250,41 +369,72 @@ static void create(lv_obj_t *panel)
 
     s.cur_page = DIAG_PAGE_GNSS_NMEA;
     g_hw_diag_cur_page = (uint8_t)s.cur_page;
-    update_title();
-    if (s_pages[s.cur_page].enter) {
-        s_pages[s.cur_page].enter(s.content_root);
-    } else {
-        show_placeholder();
-    }
+    enter_menu();
 }
 
 static void destroy(void)
 {
-    if (s_pages[s.cur_page].leave) s_pages[s.cur_page].leave();
+    if (s.mode == HW_DIAG_MODE_PAGE && s_pages[s.cur_page].leave) {
+        s_pages[s.cur_page].leave();
+    }
     /* content_root + title_lbl are deleted by router via lv_obj_del(panel). */
     memset(&s, 0, sizeof(s));
+}
+
+static void on_keypad_modal_done(bool committed, void *ctx)
+{
+    (void)committed; (void)ctx;
+    /* Resume IME processing — letter keys flow back into the IME
+     * pipeline now that the diagnostic session is over. */
+    ime_task_set_idle(false);
+    /* Caller (hw_diag) was pinned during the modal, so its menu cells
+     * survive intact. Re-paint the focus cell in case the LRU path
+     * repainted. */
+    if (s.mode == HW_DIAG_MODE_MENU) paint_all_cells();
 }
 
 static void apply(const key_event_t *ev)
 {
     if (!ev->pressed) return;
-    switch (ev->keycode) {
-        case MOKYA_KEY_LEFT:
-            switch_page((diag_page_t)((s.cur_page + DIAG_PAGE_COUNT - 1u) % DIAG_PAGE_COUNT));
-            break;
-        case MOKYA_KEY_RIGHT:
-            switch_page((diag_page_t)((s.cur_page + 1u) % DIAG_PAGE_COUNT));
-            break;
-        default:
-            if (s_pages[s.cur_page].apply) {
-                s_pages[s.cur_page].apply(ev);
-            }
-            break;
+    if (s.mode == HW_DIAG_MODE_MENU) {
+        switch (ev->keycode) {
+            case MOKYA_KEY_UP:    menu_move(-1,  0); break;
+            case MOKYA_KEY_DOWN:  menu_move(+1,  0); break;
+            case MOKYA_KEY_LEFT:  menu_move( 0, -1); break;
+            case MOKYA_KEY_RIGHT: menu_move( 0, +1); break;
+            case MOKYA_KEY_OK:
+                if ((int)s.cur_page >= (int)DIAG_PAGE_COUNT) {
+                    /* Empty cell — no-op. */
+                    break;
+                }
+                if (s.cur_page == DIAG_PAGE_BUTTONS) {
+                    /* Stop the IME pipeline before launching the modal —
+                     * letter keys at full priority would starve the LVGL
+                     * renderer and make the press feedback lag for hundreds
+                     * of ms. Re-enabled in on_keypad_modal_done(). */
+                    ime_task_set_idle(true);
+                    view_router_modal_enter(VIEW_ID_KEYPAD,
+                                            on_keypad_modal_done, NULL);
+                } else {
+                    enter_page(s.cur_page);
+                }
+                break;
+            case MOKYA_KEY_BACK:  view_router_navigate(VIEW_ID_BOOT_HOME); break;
+            default: break;
+        }
+        return;
     }
+    /* PAGE mode — BACK pops to menu, everything else goes to the page. */
+    if (ev->keycode == MOKYA_KEY_BACK) {
+        leave_page_to_menu();
+        return;
+    }
+    if (s_pages[s.cur_page].apply) s_pages[s.cur_page].apply(ev);
 }
 
 static void refresh(void)
 {
+    if (s.mode != HW_DIAG_MODE_PAGE) return;
     if (s_pages[s.cur_page].refresh) s_pages[s.cur_page].refresh();
 }
 
@@ -296,7 +446,7 @@ static const view_descriptor_t HW_DIAG_DESC = {
     .apply   = apply,
     .refresh = refresh,
     .flags   = 0,
-    .hints   = { "◀▶ 切換頁", "OK 互動", "BACK 返回" },
+    .hints   = { "↑↓←→ 選頁", "OK 進入", "BACK 返回" },
 };
 
 /* ── Page: charger readout (DIAG_PAGE_CHARGER) ────────────────────── *
@@ -554,7 +704,7 @@ static void chg_ctrl_render(void)
 
     if (s_chg_ctrl.hint_lbl != NULL) {
         lv_label_set_text(s_chg_ctrl.hint_lbl,
-                          "↑/↓ 移動  OK 切換/觸發  ◀▶ 換頁");
+                          "↑/↓ 移動  OK 切換/觸發");
     }
 }
 
@@ -744,111 +894,14 @@ static void sensors_refresh(void)
     }
 }
 
-/* ── Page: button matrix (DIAG_PAGE_BUTTONS) ─────────────────────── *
+/* ── Page: button diagnostic (DIAG_PAGE_BUTTONS) ──────────────────── *
  *
- * Real-time visualisation of the 6×6 keypad scan state. Each cell shows
- * the row/col index and lights up when the corresponding key is pressed.
- * Reads g_kp_stable (post-debounce). Below the matrix: scan tick counter
- * (proves the scan task is alive) and recent keycode log from the
- * key_event ring. */
-
-#define BTN_GRID_SIZE   24      /* per-cell pixel width/height */
-#define BTN_GRID_GAP     2
-#define BTN_GRID_X0     16
-#define BTN_GRID_Y0      0
-
-static struct {
-    lv_obj_t *cells[KEY_ROWS][KEY_COLS];
-    lv_obj_t *tick_lbl;
-    lv_obj_t *log_lbl;
-    uint32_t  last_refresh_tick;
-    uint8_t   last_state[KEY_ROWS];
-    uint32_t  last_log_idx;
-} s_buttons __attribute__((section(".psram_bss")));
-
-static void buttons_enter(lv_obj_t *root)
-{
-    /* 6×6 grid of small filled rectangles. Total grid: 6*24 + 5*2 = 154 px. */
-    for (uint8_t r = 0; r < KEY_ROWS; r++) {
-        for (uint8_t c = 0; c < KEY_COLS; c++) {
-            lv_obj_t *cell = lv_obj_create(root);
-            lv_obj_set_pos(cell,
-                           BTN_GRID_X0 + c * (BTN_GRID_SIZE + BTN_GRID_GAP),
-                           BTN_GRID_Y0 + r * (BTN_GRID_SIZE + BTN_GRID_GAP));
-            lv_obj_set_size(cell, BTN_GRID_SIZE, BTN_GRID_SIZE);
-            lv_obj_set_style_bg_color(cell, ui_color(UI_COLOR_BG_SECONDARY), 0);
-            lv_obj_set_style_bg_opa(cell, LV_OPA_COVER, 0);
-            lv_obj_set_style_border_color(cell, ui_color(UI_COLOR_BORDER_NORMAL), 0);
-            lv_obj_set_style_border_width(cell, 1, 0);
-            lv_obj_set_style_radius(cell, 2, 0);
-            lv_obj_set_style_pad_all(cell, 0, 0);
-            lv_obj_clear_flag(cell, LV_OBJ_FLAG_SCROLLABLE);
-            s_buttons.cells[r][c] = cell;
-        }
-    }
-    s_buttons.tick_lbl = mk_diag_label(root, 4, 160);
-    s_buttons.log_lbl  = mk_diag_label(root, 4, 180);
-    memset(s_buttons.last_state, 0xFF, sizeof(s_buttons.last_state));   /* force first paint */
-    s_buttons.last_refresh_tick = 0;
-    s_buttons.last_log_idx = 0;
-    buttons_refresh();
-}
-
-static void buttons_leave(void)
-{
-    memset(&s_buttons, 0, sizeof(s_buttons));
-}
-
-static void buttons_refresh(void)
-{
-    if (s_buttons.cells[0][0] == NULL) return;
-    /* Refresh fast — keys feel sluggish above ~30 ms latency. 50 ms is
-     * a good balance for visual smoothness without burning cycles. */
-    uint32_t tick = lv_tick_get();
-    if ((tick - s_buttons.last_refresh_tick) < 50u) return;
-    s_buttons.last_refresh_tick = tick;
-
-    /* Repaint cells whose row mask changed. */
-    for (uint8_t r = 0; r < KEY_ROWS; r++) {
-        uint8_t cur = g_kp_stable[r];
-        uint8_t old = s_buttons.last_state[r];
-        if (cur == old) continue;
-        s_buttons.last_state[r] = cur;
-        for (uint8_t c = 0; c < KEY_COLS; c++) {
-            bool pressed = (cur >> c) & 1u;
-            lv_obj_set_style_bg_color(s_buttons.cells[r][c],
-                pressed ? ui_color(UI_COLOR_ACCENT_FOCUS)
-                        : ui_color(UI_COLOR_BG_SECONDARY), 0);
-        }
-    }
-
-    /* Scan tick counter — proves keypad_scan_task is alive. */
-    char buf[80];
-    snprintf(buf, sizeof(buf), "scan tick: %lu",
-             (unsigned long)g_kp_scan_tick);
-    lv_label_set_text(s_buttons.tick_lbl, buf);
-
-    /* Recent keycode log. g_key_event_log[] is a 16-deep ring written
-     * by key_event_push_*. Show up to 8 newest entries from current idx. */
-    extern volatile uint8_t  g_key_event_log[];
-    extern volatile uint32_t g_key_event_log_idx;
-    extern volatile uint32_t g_key_event_pushed;
-    uint32_t idx = g_key_event_log_idx;
-    if (idx != s_buttons.last_log_idx) {
-        s_buttons.last_log_idx = idx;
-        char *p = buf;
-        char *end = buf + sizeof(buf);
-        p += snprintf(p, (size_t)(end - p), "log[%lu]:",
-                      (unsigned long)g_key_event_pushed);
-        const int LOG_DEPTH = 16;
-        for (int i = 0; i < 8 && p < end - 6; i++) {
-            int slot = ((int)idx - 1 - i) & (LOG_DEPTH - 1);
-            p += snprintf(p, (size_t)(end - p), " %02X",
-                          (unsigned)g_key_event_log[slot]);
-        }
-        lv_label_set_text(s_buttons.log_lbl, buf);
-    }
-}
+ * The keypad-test UX matches the bringup tool: physical key layout with
+ * each cell highlighting on press. Implemented by handing control to
+ * the existing VIEW_ID_KEYPAD as a modal so this page can use the full
+ * 240 px screen height; BACK in any modal auto-cancels (handled by
+ * view_router) and pops back to the menu. The launch path is in apply()
+ * — there are no enter / leave / refresh hooks for this page. */
 
 /* ── Page: TFT backlight (DIAG_PAGE_TFT_BL) ──────────────────────── *
  *
@@ -2517,7 +2570,7 @@ static void notif_render(void)
     }
     if (s_notif.hint_lbl != NULL) {
         lv_label_set_text(s_notif.hint_lbl,
-                          "↑/↓ 移動  OK 切換  FUNC 換頁  ◀▶ 換 HW 頁");
+                          "↑/↓ 移動  OK 切換  FUNC 換頁");
     }
 }
 

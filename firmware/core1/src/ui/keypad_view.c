@@ -1,14 +1,15 @@
 /* keypad_view.c — see keypad_view.h for design notes.
  *
- * Landscape 320x240 layout, grouped by colour family:
+ * Landscape 320×224 panel layout (panel sits below the 16 px global
+ * status bar), grouped by colour family:
  *
  *   y  0..13    status strip (LAST | counters)  ── with 1 px divider ──
- *   y 16..108   upper controls (92 px tall):
+ *   y 16.. 96   upper controls (80 px tall):
  *                 x  6.. 60  FUNC (top) / BACK (bottom)   [blue-dark]
- *                 x 83..179  DPAD cross (UP/LF/OK/RT/DN)  [amber-dark]
+ *                 x 93..169  DPAD cross (UP/LF/OK/RT/DN)  [amber-dark]
  *                 x 202..314 SET V+ / DEL V- (2x2)        [magenta/warm]
- *   y 110..112  horizontal divider
- *   y 114..238  5x5 half-keyboard (alpha/number)          [slate]
+ *   y 97        horizontal divider
+ *   y 100..221  5x5 half-keyboard (alpha/number)          [slate]
  *
  * Press feedback is a unified cyan accent across every group so the eye
  * can track the last-pressed key regardless of section.
@@ -22,26 +23,28 @@
 
 #include "key_event.h"
 #include "key_name.h"
+#include "keymap_matrix.h"
+#include "keypad_scan.h"
 #include "mie/keycode.h"
 
 /* ── Screen ──────────────────────────────────────────────────────────── */
 #define SCREEN_W            320
-#define SCREEN_H            240
+#define SCREEN_H            224     /* view_router panel = 320 × 224 */
 
 /* ── Status strip ────────────────────────────────────────────────────── */
 #define STATUS_H            14
 #define DIVIDER_UPPER_Y     14
-#define DIVIDER_LOWER_Y     111
+#define DIVIDER_LOWER_Y     97
 
-/* ── Upper zone (y 16..108, 92 px) ───────────────────────────────────── */
+/* ── Upper zone (y 16..96, 80 px) ────────────────────────────────────── */
 #define UPPER_Y             16
-#define UPPER_H             92
+#define UPPER_H             80
 
 /* Left column (FUNC / BACK) */
 #define LEFT_X              6
 #define LEFT_W              54
-#define SIDE_CELL_H         42
-#define SIDE_GAP_Y          8     /* 42 + 8 + 42 = 92  → fills upper zone */
+#define SIDE_CELL_H         36
+#define SIDE_GAP_Y          8     /* 36 + 8 + 36 = 80  → fills upper zone */
 
 /* Right 2x2 (SET/DEL | V+/V-) — column-major */
 #define RIGHT_CELL_W        54
@@ -50,15 +53,15 @@
 #define RIGHT_X1            (RIGHT_X0 + RIGHT_CELL_W + RIGHT_GAP_X)          /* 260 */
 
 /* DPAD — cross between left column (ends x=60) and right 2x2 (starts x=202).
- * Usable band 66..196 → centre 131. Cell 28, gap 2 → cross span 88.
- *   LEFT x  87..115    UP/OK/DOWN x 117..145    RIGHT x 147..175
- * Horizontal clearance to neighbours ≥ 27 px on each side. */
-#define DPAD_CELL           28
+ * Usable band 66..196 → centre 131. Cell 24, gap 2 → cross span 76.
+ *   LEFT x  93..117    UP/OK/DOWN x 119..143    RIGHT x 145..169
+ * Horizontal clearance to neighbours ≥ 33 px on each side. */
+#define DPAD_CELL           24
 #define DPAD_GAP            2
 #define DPAD_CX             131
-#define DPAD_CY             (UPPER_Y + UPPER_H / 2)   /* 62 */
+#define DPAD_CY             (UPPER_Y + UPPER_H / 2)   /* 56 */
 
-/* ── Lower zone (y 114..238, 124 px) — 5x5 half-keyboard ─────────────── */
+/* ── Lower zone (y 100..221, 122 px) — 5x5 half-keyboard ─────────────── */
 #define GRID_COLS           5
 #define GRID_ROWS           5
 #define GRID_CELL_W         58
@@ -66,9 +69,9 @@
 #define GRID_GAP_X          4
 #define GRID_GAP_Y          3
 /* width  = 5*58 + 4*4 = 306 → side margin (320-306)/2 = 7
- * height = 5*22 + 4*3 = 122 → fits 124 px band with 2 px margin */
+ * height = 5*22 + 4*3 = 122 → fits the 124 px band y=100..224 */
 #define GRID_X0             7
-#define GRID_Y0             116
+#define GRID_Y0             100
 
 /* ── Palette ─────────────────────────────────────────────────────────── */
 /* Dark navy background — gentler than pure black on IPS, preserves contrast */
@@ -92,9 +95,26 @@ static const lv_color_t COLOUR_VOL_IDLE   = LV_COLOR_MAKE(0x2A, 0x1F, 0x15);  /*
 static const lv_color_t COLOUR_PRESSED    = LV_COLOR_MAKE(0x22, 0xD3, 0xEE);
 static const lv_color_t COLOUR_PRESSED_BR = LV_COLOR_MAKE(0x67, 0xE8, 0xF9);
 
-/* ── Cell storage ────────────────────────────────────────────────────── */
-static lv_obj_t *s_cells[MOKYA_KEY_LIMIT];
-static lv_color_t s_cell_idle[MOKYA_KEY_LIMIT];
+/* ── Cell storage ────────────────────────────────────────────────────── *
+ *
+ * Per-cell arrays live in .psram_bss — none are touched on early-boot
+ * paths, no SWD inspection requirement, and at MOKYA_KEY_LIMIT = 64
+ * entries the combined ~600 B doesn't fit the cramped Core 1 SRAM
+ * budget (see core1-memory-budget.md). */
+static lv_obj_t  *s_cells[MOKYA_KEY_LIMIT]      __attribute__((section(".psram_bss")));
+static lv_color_t s_cell_idle[MOKYA_KEY_LIMIT]  __attribute__((section(".psram_bss")));
+/* Per-cell visual state — avoids redundant style_cell calls (which
+ * invalidate the cell area on LVGL's redraw queue every time, even when
+ * the colour doesn't actually change). */
+static bool       s_cell_pressed[MOKYA_KEY_LIMIT] __attribute__((section(".psram_bss")));
+/* Per-cell visible-press latch. The press event arrives via the view
+ * queue and the matching release follows ~5–10 ms later; if both are
+ * drained inside one LVGL refresh tick (30–100 ms) the user never sees
+ * the press flash. Latch the PRESSED visual until at least
+ * kPressLatchMs after the press event so a quick tap is always visible.
+ * Uses lv_tick_get() (ms). */
+static uint32_t   s_cell_latch_until_ms[MOKYA_KEY_LIMIT] __attribute__((section(".psram_bss")));
+static const uint32_t kPressLatchMs = 150;
 
 static lv_obj_t *s_header_label;
 static lv_obj_t *s_footer_label;
@@ -159,6 +179,8 @@ static void create(lv_obj_t *parent)
 {
     for (uint16_t i = 0; i < MOKYA_KEY_LIMIT; ++i) {
         s_cells[i] = NULL;
+        s_cell_pressed[i] = false;
+        s_cell_latch_until_ms[i] = 0;
     }
 
     /* Background */
@@ -239,9 +261,18 @@ static void apply_event(const key_event_t *ev)
         return;
     }
 
-    style_cell(cell,
-               ev->pressed ? COLOUR_PRESSED : s_cell_idle[ev->keycode],
-               ev->pressed);
+    if (ev->pressed) {
+        /* Latch the press visual; the refresh hook will hold the cell in
+         * the PRESSED colour until kPressLatchMs after this tick, even
+         * if the matching release arrives in the same render cycle. */
+        s_cell_latch_until_ms[ev->keycode] = lv_tick_get() + kPressLatchMs;
+        if (!s_cell_pressed[ev->keycode]) {
+            style_cell(cell, COLOUR_PRESSED, true);
+            s_cell_pressed[ev->keycode] = true;
+        }
+    }
+    /* On release the visual stays — refresh() will fade it back to idle
+     * once the latch expires AND g_kp_stable confirms the key is up. */
 
     char buf[24];
     snprintf(buf, sizeof(buf), "LAST: %s %s",
@@ -263,10 +294,42 @@ static void apply(const key_event_t *ev)
     lv_obj_align(s_footer_label, LV_ALIGN_TOP_RIGHT, -6, 0);
 }
 
+static void refresh(void)
+{
+    /* Re-derive each cell's visual state from g_kp_stable + the press
+     * latch. Two reasons this exists:
+     *   1. A press+release pair drained inside a single render tick
+     *      collapses to "no visible flash" if we only react to events.
+     *      The latch keeps the cell in PRESSED for kPressLatchMs.
+     *   2. While a key is held, g_kp_stable holds the bit and the cell
+     *      stays PRESSED — matches the legacy 6×6 grid behaviour.
+     * Only writes when the desired state actually changes, so an idle
+     * keypad costs one read per cell per tick + zero LVGL invalidations. */
+    uint32_t now = lv_tick_get();
+    for (uint32_t r = 0; r < KEYMAP_ROWS; ++r) {
+        uint8_t row_bits = g_kp_stable[r];
+        for (uint32_t c = 0; c < KEYMAP_COLS; ++c) {
+            mokya_keycode_t kc = g_keymap[r][c];
+            if (kc == MOKYA_KEY_NONE || kc >= MOKYA_KEY_LIMIT) continue;
+            lv_obj_t *cell = s_cells[kc];
+            if (cell == NULL) continue;
+            bool hw_pressed = ((row_bits >> c) & 1u) != 0u;
+            bool latched    = (int32_t)(s_cell_latch_until_ms[kc] - now) > 0;
+            bool want       = hw_pressed || latched;
+            if (want != s_cell_pressed[kc]) {
+                style_cell(cell, want ? COLOUR_PRESSED : s_cell_idle[kc], want);
+                s_cell_pressed[kc] = want;
+            }
+        }
+    }
+}
+
 static void destroy(void)
 {
     for (uint16_t i = 0; i < MOKYA_KEY_LIMIT; ++i) {
         s_cells[i] = NULL;
+        s_cell_pressed[i] = false;
+        s_cell_latch_until_ms[i] = 0;
     }
     s_header_label = NULL;
     s_footer_label = NULL;
@@ -278,7 +341,7 @@ static const view_descriptor_t KEYPAD_DESC = {
     .create  = create,
     .destroy = destroy,
     .apply   = apply,
-    .refresh = NULL,
+    .refresh = refresh,
     .flags   = 0,
     .hints   = { NULL, NULL, NULL },  /* debug overlay; no nav hints */
 };

@@ -45,6 +45,15 @@ extern volatile uint32_t g_lru_save_force_done;
 bool c1_storage_is_mounted(void);
 }
 
+/* Idle-mode flag — drains the queue but skips process_key. See ime_task.h.
+ * volatile + naturally-aligned bool: read/write is atomic on M33.       */
+static volatile bool s_ime_idle_mode = false;
+
+extern "C" void ime_task_set_idle(bool idle)
+{
+    s_ime_idle_mode = idle;
+}
+
 namespace {
 
 /* ── Static state ─────────────────────────────────────────────────── */
@@ -250,8 +259,9 @@ void ime_task_fn(void *) {
             TRACE("ime", "key_pop", "kc=0x%02x,p=%u",
                   (unsigned)ev.keycode, (unsigned)ev.pressed);
         }
+        bool process = got_ev && !s_ime_idle_mode;
         xSemaphoreTake(g_snapshot_mutex, portMAX_DELAY);
-        if (got_ev) {
+        if (process) {
             mie::KeyEvent mev;
             mev.keycode = (mokya_keycode_t)ev.keycode;
             mev.pressed = ev.pressed != 0;
@@ -269,7 +279,7 @@ void ime_task_fn(void *) {
         TRACE_BARE_VERBOSE("ime", "tick_end");
         xSemaphoreGive(g_snapshot_mutex);
 
-        if (got_ev) {
+        if (process) {
             __atomic_add_fetch(&g_ime_dirty_counter, 1u, __ATOMIC_RELEASE);
             TRACE_BARE("ime", "done");
         }
