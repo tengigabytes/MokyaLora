@@ -21,6 +21,7 @@
 
 #include "i2c_bus.h"
 #include "wall_clock.h"
+#include "mokya_trace.h"
 
 /* ── Constants ──────────────────────────────────────────────────────────── */
 
@@ -449,6 +450,20 @@ static void parse_pstm_rf(const char *body)
 
 static void dispatch_pstm(const char *body)
 {
+    /* Instrumentation: trace only ack-class responses to commands we
+     * care about.  10 Hz diagnostic spam (PSTMNOISE / PSTMCPU /
+     * PSTMRF / PSTMNOTCHSTATUS) drowned the 4 KB RTT up-buffer and
+     * dropped 70 % of events on the prior capture; filtering keeps
+     * LP transition replies intact. */
+    if (memcmp(body, "PSTMLOWPOWER", 12) == 0 ||
+        memcmp(body, "PSTMSTANDBY",  11) == 0 ||
+        memcmp(body, "PSTMSAVEPAR",  11) == 0 ||
+        memcmp(body, "PSTMSETPAR",   10) == 0 ||
+        memcmp(body, "PSTMGPSRESTART", 14) == 0 ||
+        memcmp(body, "PSTMGPSSUSPEND", 14) == 0 ||
+        memcmp(body, "PSTMSRR", 7) == 0) {
+        TRACE("teseo", "rx", "%.60s", body);
+    }
     /* Matches run in decreasing length order so shorter prefixes don't
      * shadow longer ones (e.g. "PSTMSETPARERROR" before "PSTMSETPAR"). */
     if (memcmp(body, "PSTMSTANDBYENABLEERROR", 22) == 0) {
@@ -611,7 +626,12 @@ static bool send_nmea(const char *body)
     uint8_t cs = nmea_xor(body, strlen(body));
     int n = snprintf(out, sizeof out, "$%s*%02X\r\n", body, cs);
     if (n <= 0 || n >= (int)sizeof out) return false;
-    return tx_command(out);
+    /* Instrumentation: emit every TX command so an RTT capture during
+     * an LP cycle shows the exact byte sequence the chip received. */
+    TRACE("teseo", "tx", "%s", body);
+    bool ok = tx_command(out);
+    if (!ok) TRACE("teseo", "tx_fail", "%s", body);
+    return ok;
 }
 
 /* ── Public API ─────────────────────────────────────────────────────────── */
