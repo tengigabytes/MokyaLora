@@ -100,6 +100,7 @@
 #include "cpu_load.h"
 #include "vib_motor.h"
 #include "power_button.h"
+#include "power_state.h"
 #include "notification.h"
 #include "notif_persist.h"
 #include "wall_clock.h"
@@ -973,11 +974,12 @@ int main(void)
 
     /* H-1 — power button (GPIO 33) driver: GPIO 33 input + pull-up,
      * falling/rising-edge IRQ, debounce + long-press FreeRTOS soft
-     * timers, DORMANT_WAKE_INTE arm. Callback defaults to NULL — the
-     * driver runs as an SWD-observable counter until consumers (sleep
-     * state machine / SOS) wire themselves up via
-     * power_button_set_callback(). */
+     * timers, DORMANT_WAKE_INTE arm. */
     power_button_init();
+    /* Minimal ACTIVE/IDLE seed: short-click toggles the LM27965 TFT
+     * backlight to demonstrate the driver end-to-end.  Long-press is
+     * a placeholder — power menu / SOS view will subscribe later. */
+    power_state_init();
 
     #undef TASK_START_OR_PANIC
 
