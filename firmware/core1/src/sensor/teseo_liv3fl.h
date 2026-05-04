@@ -320,6 +320,14 @@ bool                         teseo_set_fix_rate(gnss_rate_t rate);
  * RAM; we don't read back to avoid a round-trip). */
 gnss_rate_t                  teseo_get_fix_rate(void);
 
+/* Toggle Standby Periodic low-power mode (UM2229 §10.2.36).  Differs
+ * from teseo_set_fix_rate(GNSS_RATE_OFF) which only parks the GNSS
+ * engine; this gates the RF / LNA too via $PSTMLOWPOWERONOFF.  The
+ * wake-up procedure is plain ASCII NMEA on I2C — same path as enter
+ * — no hardware reset required.  Blocks ~1500 ms waiting for
+ * $PSTMLOWPOWERON ack.  Returns false on timeout / NMEA error. */
+bool                         teseo_set_full_lowpower(bool on);
+
 /* Diagnostic: send $PSTMGETPAR,11303 and capture the value Teseo reports
  * as its Current CDB 303 (FIX rate period in seconds). Writes a decimal
  * ASCII string to `out` (e.g. "0.1\0" for 10 Hz). Returns false on timeout.

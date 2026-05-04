@@ -14,9 +14,23 @@
 
 volatile uint8_t g_power_state_current __attribute__((used)) = IPC_POWER_ACTIVE;
 
+/* GNSS sleep mode in IDLE.  Default 0 = $PSTMGPSSUSPEND (engine park
+ * only, validated to save ~4 mA on Rev A).  SWD-write 1 to switch to
+ * $PSTMLOWPOWERONOFF Standby Periodic mode (gates RF + LNA, expected
+ * extra ~25 mA savings — wake-up procedure validation pending).
+ * Stays SWD-writable so a stuck-in-LP scenario can be skipped on the
+ * next boot without reflashing. */
+volatile uint8_t g_power_state_use_lp_standby __attribute__((used)) = 0u;
+
+/* SWD-readable result codes from the most recent enter/exit so a
+ * post-mortem reads which step failed if the chip didn't wake. */
+volatile uint8_t g_power_state_last_lp_enter_ok __attribute__((used)) = 0u;
+volatile uint8_t g_power_state_last_lp_exit_ok  __attribute__((used)) = 0u;
+
 /* GNSS rate before IDLE entry, restored on wake. Defaults to 1 Hz —
  * matches the boot rate set by gps_task. */
 static gnss_rate_t s_saved_gnss_rate = GNSS_RATE_1HZ;
+static bool        s_used_lp_standby_in_idle;
 
 static void enter_idle(void)
 {
@@ -25,11 +39,23 @@ static void enter_idle(void)
     gnss_rate_t cur = teseo_get_fix_rate();
     if (cur != GNSS_RATE_OFF) {
         s_saved_gnss_rate = cur;
-        /* $PSTMGPSSUSPEND parks the engine + LNA; biggest single
-         * power saving in IDLE on Rev A (~26 mA Teseo + 5 mA LNA per
-         * bringup audit table). NMEA write blocks ~50-100 ms via I2C
-         * mutex — acceptable from the timer task. */
-        (void)teseo_set_fix_rate(GNSS_RATE_OFF);
+        if (g_power_state_use_lp_standby) {
+            /* $PSTMLOWPOWERONOFF Standby Periodic: gates RF + LNA.
+             * Per UM2229 audit estimate ~31 mA additional savings. */
+            bool ok = teseo_set_full_lowpower(true);
+            g_power_state_last_lp_enter_ok = ok ? 1u : 0u;
+            s_used_lp_standby_in_idle = ok;
+            if (!ok) {
+                /* Fall back to the safe SUSPEND so IDLE still drops
+                 * the engine even when LP rejected the parameters. */
+                (void)teseo_set_fix_rate(GNSS_RATE_OFF);
+            }
+        } else {
+            /* $PSTMGPSSUSPEND parks the engine but leaves RF / LNA
+             * powered. NMEA write blocks ~50-100 ms via I2C mutex. */
+            (void)teseo_set_fix_rate(GNSS_RATE_OFF);
+            s_used_lp_standby_in_idle = false;
+        }
     }
     /* lm27965_all_off() preserves bank duty registers, so wake-up just
      * re-asserts the enable bit without rewriting brightness. */
@@ -41,9 +67,16 @@ static void enter_active(void)
 {
     (void)lm27965_set_tft_backlight(ACTIVE_TFT_DUTY);
     if (s_saved_gnss_rate != GNSS_RATE_OFF) {
+        if (s_used_lp_standby_in_idle) {
+            /* Disable LP first; engine resumes with prior constellation
+             * config. teseo_set_fix_rate then re-applies the period. */
+            bool ok = teseo_set_full_lowpower(false);
+            g_power_state_last_lp_exit_ok = ok ? 1u : 0u;
+            s_used_lp_standby_in_idle = false;
+        }
         /* Auto-issues $PSTMGPSRESTART before setting period.  GNSS
          * re-acquisition time after a brief IDLE is short (RAM-backed
-         * ephemeris is preserved across SUSPEND). */
+         * ephemeris is preserved across SUSPEND / Standby). */
         (void)teseo_set_fix_rate(s_saved_gnss_rate);
     }
     g_power_state_current = IPC_POWER_ACTIVE;

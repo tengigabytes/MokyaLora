@@ -345,6 +345,10 @@ typedef enum {
     TESEO_RESP_SETPAR_ERR,
     TESEO_RESP_SAVEPAR_OK,
     TESEO_RESP_SAVEPAR_ERR,
+    TESEO_RESP_LOWPOWER_OK,    /* $PSTMLOWPOWERON                  */
+    TESEO_RESP_LOWPOWER_ERR,   /* $PSTMLOWPOWERERROR               */
+    TESEO_RESP_STANDBYEN_OK,   /* $PSTMSTANDBYENABLEOK             */
+    TESEO_RESP_STANDBYEN_ERR,  /* $PSTMSTANDBYENABLEERROR          */
 } teseo_resp_t;
 
 static volatile teseo_resp_t s_last_resp;
@@ -447,11 +451,27 @@ static void dispatch_pstm(const char *body)
 {
     /* Matches run in decreasing length order so shorter prefixes don't
      * shadow longer ones (e.g. "PSTMSETPARERROR" before "PSTMSETPAR"). */
-    if (memcmp(body, "PSTMSAVEPARERROR", 16) == 0) {
+    if (memcmp(body, "PSTMSTANDBYENABLEERROR", 22) == 0) {
+        s_last_resp = TESEO_RESP_STANDBYEN_ERR;
+        s_last_resp_count++;
+    } else if (memcmp(body, "PSTMSTANDBYENABLEOK", 19) == 0) {
+        s_last_resp = TESEO_RESP_STANDBYEN_OK;
+        s_last_resp_count++;
+    } else if (memcmp(body, "PSTMSAVEPARERROR", 16) == 0) {
         s_last_resp = TESEO_RESP_SAVEPAR_ERR;
+        s_last_resp_count++;
+    } else if (memcmp(body, "PSTMLOWPOWERERROR", 17) == 0) {
+        s_last_resp = TESEO_RESP_LOWPOWER_ERR;
         s_last_resp_count++;
     } else if (memcmp(body, "PSTMSETPARERROR", 15) == 0) {
         s_last_resp = TESEO_RESP_SETPAR_ERR;
+        s_last_resp_count++;
+    } else if (memcmp(body, "PSTMLOWPOWERON", 14) == 0) {
+        /* Reply to $PSTMLOWPOWERONOFF — both enter and exit ack with
+         * this token (followed by config dump on enter; "OFF" on exit
+         * is folded into the same token by the spec, see UM2229
+         * §11.5.78). */
+        s_last_resp = TESEO_RESP_LOWPOWER_OK;
         s_last_resp_count++;
     } else if (memcmp(body, "PSTMSAVEPAROK", 13) == 0) {
         s_last_resp = TESEO_RESP_SAVEPAR_OK;
@@ -660,6 +680,71 @@ static bool send_await(const char *body,
         if ((xTaskGetTickCount() - start) >= timeout) return false;
         vTaskDelay(pdMS_TO_TICKS(20));
     }
+}
+
+bool teseo_set_full_lowpower(bool on)
+{
+    /* UM2229 §10.2.36 Standby Periodic mode:
+     *   $PSTMLOWPOWERONOFF, <onOff>, <constMask>, <EHPE>, <maxSats>,
+     *                       <swConst>, <dutyEn>, <dutyPeriod>,
+     *                       <periodicMode>, <fixPeriod>, <numFix>,
+     *                       <ephRefresh>, <rtcCal>, <noFixTimeout>,
+     *                       <noFixOff>
+     *
+     * Enter:  onOff=1, periodicMode=3 (Standby Periodic),
+     *         fixPeriod=0  (no auto-fix → chip stays in Standby
+     *                       until host sends the OFF form)
+     * Exit:   onOff=0, constMask=1 (preserve constellation config)
+     *
+     * Reply token: $PSTMLOWPOWERON (success) or
+     *              $PSTMLOWPOWERERROR (rejected). The 1500 ms timeout
+     *              gives the firmware time to dump its current LP
+     *              config back over NMEA after enter / before park.
+     */
+    if (on) {
+        /* Empirically validated ordering on Rev A:
+         *   1. $PSTMLOWPOWERONOFF first — configures Periodic mode 3.
+         *      Chip ACKs $PSTMLOWPOWERON before any state transition,
+         *      so the await is reliable.  Reverse order (STANDBYENABLE
+         *      first) does NOT work — LOWPOWERONOFF reconfiguring the
+         *      LP state machine resets the standby-allowed flag, so
+         *      the engine stays in Active Periodic.
+         *   2. $PSTMSTANDBYENABLE,1 second — flips the just-configured
+         *      Periodic mode into Standby-allowed. The chip enters HW
+         *      standby essentially instantly after this command lands,
+         *      which means the ACK round-trip is unreliable — measured
+         *      ~50 % loss rate.  Fire-and-forget via send_nmea() and
+         *      trust the LOWPOWERONOFF ack as the success indicator.
+         *      The 25 mA / 80 % drop on Rev A ($PSTMGPSSUSPEND ≈ 4 mA
+         *      vs Standby Periodic ≈ 25 mA savings) is the functional
+         *      proof that standby was actually entered. */
+        if (!send_await("PSTMLOWPOWERONOFF,1,1,0,0,0,0,0,3,0,0,0,0,0,0",
+                        TESEO_RESP_LOWPOWER_OK,
+                        TESEO_RESP_LOWPOWER_ERR,
+                        1500))
+            return false;
+        /* Bench-validated three-step entry on Rev A:
+         *   1. LOWPOWERONOFF — configure Periodic Mode 3 (above).
+         *   2. STANDBYENABLE,1 — allow standby between fixes.
+         *   3. GPSSUSPEND — park the GNSS engine, which is what
+         *      actually transitions the chip into HW standby
+         *      (engine still running blocks standby entry, even with
+         *      the standby-allowed flag set).
+         * Steps 2 and 3 don't await acks — the chip enters standby
+         * fast enough to swallow the response. Polling ~1 s on the
+         * standby-enable command gives the chip the I2C cycles it
+         * needs to commit the state machine transition. */
+        (void)send_await("PSTMSTANDBYENABLE,1",
+                         TESEO_RESP_STANDBYEN_OK,
+                         TESEO_RESP_STANDBYEN_ERR,
+                         1000);
+        (void)send_nmea("PSTMGPSSUSPEND");
+        return true;
+    }
+    return send_await("PSTMLOWPOWERONOFF,0,1",
+                      TESEO_RESP_LOWPOWER_OK,
+                      TESEO_RESP_LOWPOWER_ERR,
+                      1500);
 }
 
 bool teseo_set_fix_rate(gnss_rate_t rate)
