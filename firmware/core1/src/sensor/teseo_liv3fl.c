@@ -739,8 +739,28 @@ bool teseo_set_full_lowpower(bool on)
                          TESEO_RESP_STANDBYEN_ERR,
                          1000);
         (void)send_nmea("PSTMGPSSUSPEND");
+        /* Sync the cached fix rate with the suspended-engine state so
+         * the eventual teseo_set_fix_rate() on wake takes the
+         * "OFF -> rate" branch and emits the explicit PSTMGPSRESTART.
+         * Skipping this leaves s_fix_rate at the prior non-OFF value;
+         * the rate restore path then thinks the engine is already
+         * running at the target rate and never re-arms it, leaving
+         * ACTIVE current ~25 mA below the clean-boot baseline. */
+        s_fix_rate = GNSS_RATE_OFF;
         return true;
     }
+    /* Wake. The chip's LP state machine is sticky: a STANDBYENABLE,1
+     * applied during entry latches the "standby allowed" flag in
+     * Teseo RAM and survives across $PSTMLOWPOWERONOFF,0.  Without
+     * an explicit STANDBYENABLE,0 the next entry attempt either
+     * fails to engage HW standby (engine in partial-active state)
+     * or leaves ACTIVE current ~25 mA below the clean-boot baseline.
+     * Order: clear standby-allow FIRST, then disable LP, then let
+     * teseo_set_fix_rate restart the engine. */
+    (void)send_await("PSTMSTANDBYENABLE,0",
+                     TESEO_RESP_STANDBYEN_OK,
+                     TESEO_RESP_STANDBYEN_ERR,
+                     500);
     return send_await("PSTMLOWPOWERONOFF,0,1",
                       TESEO_RESP_LOWPOWER_OK,
                       TESEO_RESP_LOWPOWER_ERR,

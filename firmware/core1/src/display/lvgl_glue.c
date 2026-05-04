@@ -141,6 +141,14 @@ static void lvgl_task(void *arg)
         if (want_sleep != panel_asleep) {
             display_panel_sleep(want_sleep);
             panel_asleep = want_sleep;
+            if (!want_sleep) {
+                /* Wake: force a full redraw. SLPOUT preserves frame
+                 * buffer, but widget state changed silently while we
+                 * were skipping lv_timer_handler — without an explicit
+                 * invalidate the partial dirty-rect refresh leaves the
+                 * panel showing a stale + new mosaic ("破圖"). */
+                lv_obj_invalidate(lv_screen_active());
+            }
         }
         if (panel_asleep) {
             /* Skip lv_timer_handler entirely — backlight is off, so
