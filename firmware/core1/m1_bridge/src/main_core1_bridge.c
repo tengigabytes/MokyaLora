@@ -99,6 +99,7 @@
 #include "msp_canary.h"
 #include "cpu_load.h"
 #include "vib_motor.h"
+#include "power_button_probe.h"
 #include "notification.h"
 #include "notif_persist.h"
 #include "wall_clock.h"
@@ -969,6 +970,12 @@ int main(void)
     /* Notification system — boot defaults until notif_persist loads
      * the persisted settings later in bridge_task setup. */
     notification_init();
+
+    /* H-1 Step 1 — power button (GPIO 33) existence probe. Configures
+     * GPIO 33 as input + internal pull-up; no task, no IPC, no UI.
+     * Host reads SIO GPIO_HI_IN[1] @ 0xD0000008 via SWD to observe the
+     * pin level while pressing SW38. Remove once Step 1 is signed off. */
+    power_button_probe_init();
 
     #undef TASK_START_OR_PANIC
 

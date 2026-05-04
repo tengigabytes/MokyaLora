@@ -1,6 +1,6 @@
 # Firmware Status
 
-Last updated: 2026-05-02. Authoritative for current phase and commit state.
+Last updated: 2026-05-04. Authoritative for current phase and commit state.
 For full narrative history see `docs/archive/phase2-log.md`.
 
 ---
@@ -36,6 +36,7 @@ For full narrative history see `docs/archive/phase2-log.md`.
 | Phase 9 | Soft RTC (wall_clock UTC+TZ, GNSS sync toggle, SysDiag time page) | ✅ Done | — |
 | Phase 9b | UTC unix-second DM timestamps (epoch in dm_store, HH:MM in UI) | ✅ Done | `0f3c5d4` |
 | Phase 4.3 | HW Diag charge-control page (EN_CHG/HIZ/WD/SYSRESET) | ✅ Done | — |
+| H-1 probe | GPIO 33 wake-source validation (button HW + IRQ + INTE4) | ✅ Done | — |
 
 ---
 

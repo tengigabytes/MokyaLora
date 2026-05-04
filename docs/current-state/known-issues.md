@@ -29,7 +29,7 @@ Active bugs and limitations that are not yet fixed.
 |----|---------|-------------------|-------|
 | H-12 | LRU persist `last_err = -5 (LFS_ERR_IO)` carried in from boot | lru_persist | Surfaces in `test_l1_lru_lfs.py` info line; one save attempt at boot lands before c1_storage finishes mounting. Counter does not increment on subsequent saves; functional impact = 0. Investigate mount-order race in next session. |
 | H-9 | Both I2C buses share i2c1 on Rev A (GPIO mod-4 constraint) | All I2C drivers | Time-mux mutex in place; Rev B fix planned |
-| H-11 | DORMANT wake-up not validated | power_task | System uses SLEEP only; DORMANT deferred |
+| H-11 | DORMANT entry not exercised end-to-end | power_task | GPIO 33 wake source path validated 2026-05-04 (probe in `firmware/core1/src/power/power_button_probe.c`): SW38 press pulls GPIO 33 LOW through D46 + R45, falling-edge IRQ fires (`g_pwrbtn_irq_count`), `DORMANT_WAKE_INTE4` bit 6 arms correctly. Full DORMANT entry still requires two-core handshake (Core 0 must park before Core 1 stops system clocks). |
 | — | TZ auto-detection missing (wall_clock TZ must be set manually) | wall_clock | Manual set via SysDiag time page |
 | — | GNSS-based RTC sync not automatic (manual toggle only) | wall_clock, gps_task | Planned for Phase 9c when GNSS outdoor fix available |
 | — | B3-P4 ModuleConfig 15 keys not end-to-end tested | settings_view, ipc_config_handler | Functional path exists; SWD regression missing |
