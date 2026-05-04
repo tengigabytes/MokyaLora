@@ -35,6 +35,8 @@
 #include "display.h"
 #include "view_router.h"
 #include "lm27965.h"
+#include "ipc_protocol.h"
+#include "power_state.h"
 
 #include "lvgl.h"
 
@@ -127,8 +129,29 @@ static void lvgl_task(void *arg)
      * linker assertion. RTT log lets us read peak usage without
      * paying any RAM cost. Filter with `grep lvgl_mem` on the capture. */
     uint32_t mon_last_ms = 0;
+    bool panel_asleep = false;
 
     for (;;) {
+        /* Track the global power-state byte so this task is the one
+         * driver that gates the panel SLPIN/OUT command stream — the
+         * display API is single-owner and lvgl_task is that owner. */
+        bool want_sleep =
+            (g_power_state_current == IPC_POWER_IDLE) ||
+            (g_power_state_current == IPC_POWER_SLEEP);
+        if (want_sleep != panel_asleep) {
+            display_panel_sleep(want_sleep);
+            panel_asleep = want_sleep;
+        }
+        if (panel_asleep) {
+            /* Skip lv_timer_handler entirely — backlight is off, so
+             * there is no user-visible value in burning CPU cycles
+             * on widget redraws. The 250 ms wake granularity is
+             * fine; the click that takes us back to ACTIVE drains
+             * via the FreeRTOS timer service, which is independent. */
+            vTaskDelay(pdMS_TO_TICKS(250));
+            continue;
+        }
+
         uint32_t next = lv_timer_handler();
         view_router_tick();
 

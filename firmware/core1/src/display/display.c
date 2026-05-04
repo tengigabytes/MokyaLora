@@ -242,3 +242,22 @@ void display_wait_te_rise(void)
     while ( gpio_get(PIN_TFT_TE)) tight_loop_contents();
     while (!gpio_get(PIN_TFT_TE)) tight_loop_contents();
 }
+
+void display_panel_sleep(bool sleep)
+{
+    if (sleep) {
+        /* SLPIN (0x10): datasheet V1.3 §9.1.10 — caller must wait
+         * ≥ 5 ms before any subsequent command. The 120 ms cited for
+         * SLPOUT only applies on wake; SLPIN itself settles fast. */
+        bus_send_cmd(0x10);
+        sleep_ms(5);
+    } else {
+        /* SLPOUT: 120 ms required before next command per
+         * datasheet §9.1.11. Frame buffer contents are preserved
+         * across the sleep cycle, so no redraw is strictly
+         * necessary — but LVGL will refresh on the next dirty
+         * area regardless. */
+        bus_send_cmd(ST7789_SLPOUT);
+        sleep_ms(120);
+    }
+}

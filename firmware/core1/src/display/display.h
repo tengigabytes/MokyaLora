@@ -51,3 +51,11 @@ void display_wait_te_rise(void);
 /* Solid-colour full-screen fill via 2-byte ring DMA — no framebuffer needed.
  * Used by the M3.1 standalone test. */
 void display_fill_solid(uint16_t rgb565);
+
+/* Park the panel in low-power Sleep-In state (SLPIN, opcode 0x10).
+ * Internal frame buffer contents are preserved; the panel's analog
+ * blocks (booster, regulators) are powered down.  Datasheet typical
+ * current after SLPIN ≤ 10 µA + leakage.  Caller MUST run from the
+ * single display owner (lvgl_task) and MUST NOT push pixels until
+ * display_panel_sleep(false) returns. */
+void display_panel_sleep(bool sleep);
