@@ -17,6 +17,8 @@
 #include "lis2mdl.h"
 #include "lps22hh.h"
 #include "lsm6dsv16x.h"
+#include "ipc_protocol.h"
+#include "power_state.h"
 
 #define TICK_PERIOD_MS          100u  /* 10 Hz master tick */
 #define LPS22HH_PERIOD_TICKS    10u   /* 1 Hz poll                          */
@@ -45,14 +47,22 @@ static void sensor_task(void *pv)
     TickType_t last = xTaskGetTickCount();
     uint32_t   tick = 0;
     for (;;) {
-        if ((tick % LPS22HH_PERIOD_TICKS) == 0) {
-            (void)lps22hh_poll();
-        }
-        if ((tick % LIS2MDL_PERIOD_TICKS) == 0) {
-            (void)lis2mdl_poll();
-        }
-        if ((tick % LSM6DSV16X_PERIOD_TICKS) == 0) {
-            (void)lsm6dsv16x_poll();
+        /* Skip the whole 10 Hz I2C poll burst while the system is in
+         * IDLE / SLEEP — the data isn't going anywhere with the screen
+         * off, and avoiding the bus traffic also lets i2c_bus_acquire
+         * stay un-contended for whatever else (charger 1 Hz poll,
+         * GNSS suspend / restore writes) needs the mutex. */
+        uint8_t pstate = g_power_state_current;
+        if (pstate != IPC_POWER_IDLE && pstate != IPC_POWER_SLEEP) {
+            if ((tick % LPS22HH_PERIOD_TICKS) == 0) {
+                (void)lps22hh_poll();
+            }
+            if ((tick % LIS2MDL_PERIOD_TICKS) == 0) {
+                (void)lis2mdl_poll();
+            }
+            if ((tick % LSM6DSV16X_PERIOD_TICKS) == 0) {
+                (void)lsm6dsv16x_poll();
+            }
         }
         tick++;
         vTaskDelayUntil(&last, pdMS_TO_TICKS(TICK_PERIOD_MS));
