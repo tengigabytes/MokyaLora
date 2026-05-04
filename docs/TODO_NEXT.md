@@ -9,7 +9,7 @@ For bug details see `docs/current-state/known-issues.md`.
 
 | # | Item | Blocks | Files | Next step | Est. |
 |---|------|--------|-------|-----------|------|
-| H-1 | Power button (GPIO 33) driver | SOS Z-1/Z-2/Z-3 entirely | `firmware/core1/src/power/` | Implement `power_button.{c,h}` with ISR + debounce | 2–3h |
+| ~~H-1~~ | ~~Power button (GPIO 33) driver~~ | ✅ 2026-05-04 — `firmware/core1/src/power/power_button.{c,h}` (ISR + debounce + long-press, callback API). SOS still blocked on UI + IPC plumbing, not the driver. | — | — |
 | H-2 | BQ27441 cold-boot NACK workaround | Fuel gauge unreliable on 20% of cold boots | `fuel_gauge_task.c` | Investigate GPOUT pull-up; add 500 ms init retry | 1h |
 | ~~H-3~~ | ~~Phase 9 RTC harness~~ | ✅ Session 2 (commit `aff0aa2`) — `scripts/test_l1_rtc.py` | — | — |
 | ~~H-4~~ | ~~Phase 8 notification stress harness~~ | ✅ Session 2 — `scripts/test_l1_notif_stress.py` | — | — |

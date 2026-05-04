@@ -17,7 +17,7 @@ Active bugs and limitations that are not yet fixed.
 
 | ID | Summary | Affected component | Workaround | Path to fix |
 |----|---------|-------------------|-----------|------------|
-| H-10 | Power button (GPIO 33) not driven | SOS Z-1/Z-2/Z-3 blocked | N/A — SOS entirely blocked | Implement GPIO 33 driver |
+| H-10 | Power button driver landed but no consumers wired | SOS Z-1/Z-2/Z-3 still blocked on UI side | Driver runs as SWD-observable counter; callback set to NULL by default | Wire SOS view + IPC_CMD_POWER_STATE to `power_button_set_callback()` |
 | H-5 | BQ27441 cold-boot I2C NACK (~20% of boots) | fuel_gauge_task | 500 ms retry loop | Investigate GPOUT pull-up; deferred to Rev B |
 | P1.6.1 | MIE LRU: long-passage warm lift flat (kCap=128 insufficient) | ime_logic, LruCache | N/A | Increase kCap or implement bi-gram ranking |
 

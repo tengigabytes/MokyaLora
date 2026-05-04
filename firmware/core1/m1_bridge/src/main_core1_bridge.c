@@ -99,7 +99,7 @@
 #include "msp_canary.h"
 #include "cpu_load.h"
 #include "vib_motor.h"
-#include "power_button_probe.h"
+#include "power_button.h"
 #include "notification.h"
 #include "notif_persist.h"
 #include "wall_clock.h"
@@ -971,11 +971,13 @@ int main(void)
      * the persisted settings later in bridge_task setup. */
     notification_init();
 
-    /* H-1 Step 1 — power button (GPIO 33) existence probe. Configures
-     * GPIO 33 as input + internal pull-up; no task, no IPC, no UI.
-     * Host reads SIO GPIO_HI_IN[1] @ 0xD0000008 via SWD to observe the
-     * pin level while pressing SW38. Remove once Step 1 is signed off. */
-    power_button_probe_init();
+    /* H-1 — power button (GPIO 33) driver: GPIO 33 input + pull-up,
+     * falling/rising-edge IRQ, debounce + long-press FreeRTOS soft
+     * timers, DORMANT_WAKE_INTE arm. Callback defaults to NULL — the
+     * driver runs as an SWD-observable counter until consumers (sleep
+     * state machine / SOS) wire themselves up via
+     * power_button_set_callback(). */
+    power_button_init();
 
     #undef TASK_START_OR_PANIC
 

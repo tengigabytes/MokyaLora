@@ -201,7 +201,7 @@ add_executable(core1_bridge
     ${POWER_DIR}/bq27441.c
     ${POWER_DIR}/lm27965.c
     ${POWER_DIR}/vib_motor.c
-    ${POWER_DIR}/power_button_probe.c
+    ${POWER_DIR}/power_button.c
     ${POWER_DIR}/watchdog_task.c
     ${MESSAGES_DIR}/notification.c
     ${MESSAGES_DIR}/notif_persist.c
