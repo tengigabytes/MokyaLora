@@ -49,6 +49,12 @@ bool                      lis2mdl_init(void);
  * state snapshot. Returns true if a valid sample was captured. */
 bool                      lis2mdl_poll(void);
 
+/* Toggle MD between Continuous (active=true) and Idle (active=false).
+ * Idle is the lowest-power non-active state per DS12144 Table 25;
+ * COMP_TEMP_EN stays asserted as required by §8.5.
+ * Idd: 10 Hz HR ~100 µA → idle ~1.5 µA (Table 4 / Table 10). */
+bool                      lis2mdl_set_active(bool active);
+
 /* Stable pointer to the latest snapshot. Fields are updated without
  * locking — individual field tears are tolerated (UI / SWD observers). */
 const lis2mdl_state_t    *lis2mdl_get_state(void);

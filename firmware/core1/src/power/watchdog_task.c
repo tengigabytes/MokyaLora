@@ -7,6 +7,7 @@
 #include "ipc_shared_layout.h"
 #include "postmortem.h"
 #include "msp_canary.h"
+#include "power_state.h"
 
 volatile uint32_t g_wd_state;
 
@@ -75,6 +76,11 @@ static void wd_task(void *pv)
          * g_msp_peak_used / g_msp_low_water_addr for SWD readback. */
         msp_canary_refresh();
 
+        /* SWD-pokeable power-state transition.  Cheap when no request
+         * pending; otherwise calls into the same enter_idle/active path
+         * as a physical button click.  Bench / debug only. */
+        power_state_swd_poll();
+
         vTaskDelay(pdMS_TO_TICKS(WD_TICK_MS));
     }
 }
@@ -82,9 +88,11 @@ static void wd_task(void *pv)
 BaseType_t watchdog_task_start(UBaseType_t priority)
 {
     if (s_handle != NULL) return pdPASS;
-    /* 192 words plenty — wd_task only does atomic loads, integer math,
-     * and a register write inside watchdog_update(). No printf, no
-     * blocking calls, no callbacks. */
-    BaseType_t rc = xTaskCreate(wd_task, "wd", 192, NULL, priority, &s_handle);
+    /* 256 words: 192 was enough for the wd-only workload, but
+     * power_state_swd_poll() calls enter_idle/enter_active which in
+     * turn call teseo_set_full_lowpower (send_await with 80-byte NMEA
+     * scratch on stack) + lm27965_all_off + sensor_set_active * 3.
+     * Adds ~200 bytes peak; bumped headroom keeps a future drift safe. */
+    BaseType_t rc = xTaskCreate(wd_task, "wd", 256, NULL, priority, &s_handle);
     return rc;
 }

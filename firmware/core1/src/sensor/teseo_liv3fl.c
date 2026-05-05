@@ -704,83 +704,84 @@ static bool send_await(const char *body,
 
 bool teseo_set_full_lowpower(bool on)
 {
-    /* UM2229 §10.2.36 Standby Periodic mode:
+    /* UM2229 §10.2.36 $PSTMLOWPOWERONOFF — Active Periodic mode:
      *   $PSTMLOWPOWERONOFF, <onOff>, <constMask>, <EHPE>, <maxSats>,
      *                       <swConst>, <dutyEn>, <dutyPeriod>,
      *                       <periodicMode>, <fixPeriod>, <numFix>,
      *                       <ephRefresh>, <rtcCal>, <noFixTimeout>,
      *                       <noFixOff>
      *
-     * Enter:  onOff=1, periodicMode=3 (Standby Periodic),
-     *         fixPeriod=0  (no auto-fix → chip stays in Standby
-     *                       until host sends the OFF form)
-     * Exit:   onOff=0, constMask=1 (preserve constellation config)
+     * Rev A uses periodicMode=1 (Active Periodic), NOT periodicMode=3
+     * (Standby Periodic).  Reasons (see known-issues H-14):
+     *   - Mode 3 enters HW Standby (UM2229 §9.2.1: "ARM Core state and
+     *     on-board memories except backup RAM are lost"), which power-
+     *     gates the I2C slave.  Wake from HW Standby is only via WAKEUP
+     *     pin (LIV3FL pin 5), nReset pin 9, or VCC cycle — none routed
+     *     to the RP2350 on Rev A.  Bench-validated unrecoverable.
+     *   - Mode 1 keeps the ARM core alive in WFI on the RING oscillator
+     *     between fix windows (UM2229 §9.2 "ensure continuity of
+     *     software execution and maintain data").  I2C slave handler
+     *     stays runnable, so wake commands are reliably ack-able.
      *
-     * Reply token: $PSTMLOWPOWERON (success) or
-     *              $PSTMLOWPOWERERROR (rejected). The 1500 ms timeout
-     *              gives the firmware time to dump its current LP
-     *              config back over NMEA after enter / before park.
+     * fixPeriod=300 s: chip auto-runs a fix every 5 minutes; between
+     * fix windows it idles in WFI/RING-osc.  Worst-case host-command
+     * latency in IDLE = one fix_period; at fp=300 the average current
+     * is dominated by the WFI between-fix term (~99.5 % duty).
+     * Bench (Rev A, USB meter): between-fix steady state ~33 mA,
+     * fix burst ~50 mA for ~1.5 s every 300 s, time-averaged ~33 mA.
+     * 11 mA better than GPSSUSPEND's 44 mA. Test methodology note:
+     * sampling within ~5 s of IDLE entry catches the initial fix burst,
+     * not the WFI steady state — wait >10 s before reading.
+     *
+     * STANDBYENABLE / GPSSUSPEND are NOT issued — those are Mode 3 only
+     * (they switch the periodic state machine into Standby-allowed +
+     * park the engine).  Mode 1 manages its own engine cycling.
+     *
+     * Reply token: $PSTMLOWPOWERON (success) / $PSTMLOWPOWERERROR.
      */
     if (on) {
-        /* Empirically validated ordering on Rev A:
-         *   1. $PSTMLOWPOWERONOFF first — configures Periodic mode 3.
-         *      Chip ACKs $PSTMLOWPOWERON before any state transition,
-         *      so the await is reliable.  Reverse order (STANDBYENABLE
-         *      first) does NOT work — LOWPOWERONOFF reconfiguring the
-         *      LP state machine resets the standby-allowed flag, so
-         *      the engine stays in Active Periodic.
-         *   2. $PSTMSTANDBYENABLE,1 second — flips the just-configured
-         *      Periodic mode into Standby-allowed. The chip enters HW
-         *      standby essentially instantly after this command lands,
-         *      which means the ACK round-trip is unreliable — measured
-         *      ~50 % loss rate.  Fire-and-forget via send_nmea() and
-         *      trust the LOWPOWERONOFF ack as the success indicator.
-         *      The 25 mA / 80 % drop on Rev A ($PSTMGPSSUSPEND ≈ 4 mA
-         *      vs Standby Periodic ≈ 25 mA savings) is the functional
-         *      proof that standby was actually entered. */
-        if (!send_await("PSTMLOWPOWERONOFF,1,1,0,0,0,0,0,3,0,0,0,0,0,0",
+        if (!send_await("PSTMLOWPOWERONOFF,1,1,0,0,0,0,0,1,300,0,0,0,0,0",
                         TESEO_RESP_LOWPOWER_OK,
                         TESEO_RESP_LOWPOWER_ERR,
                         1500))
             return false;
-        /* Bench-validated three-step entry on Rev A:
-         *   1. LOWPOWERONOFF — configure Periodic Mode 3 (above).
-         *   2. STANDBYENABLE,1 — allow standby between fixes.
-         *   3. GPSSUSPEND — park the GNSS engine, which is what
-         *      actually transitions the chip into HW standby
-         *      (engine still running blocks standby entry, even with
-         *      the standby-allowed flag set).
-         * Steps 2 and 3 don't await acks — the chip enters standby
-         * fast enough to swallow the response. Polling ~1 s on the
-         * standby-enable command gives the chip the I2C cycles it
-         * needs to commit the state machine transition. */
-        (void)send_await("PSTMSTANDBYENABLE,1",
-                         TESEO_RESP_STANDBYEN_OK,
-                         TESEO_RESP_STANDBYEN_ERR,
-                         1000);
-        (void)send_nmea("PSTMGPSSUSPEND");
-        /* Sync the cached fix rate with the suspended-engine state so
-         * the eventual teseo_set_fix_rate() on wake takes the
-         * "OFF -> rate" branch and emits the explicit PSTMGPSRESTART.
-         * Skipping this leaves s_fix_rate at the prior non-OFF value;
-         * the rate restore path then thinks the engine is already
-         * running at the target rate and never re-arms it, leaving
-         * ACTIVE current ~25 mA below the clean-boot baseline. */
-        s_fix_rate = GNSS_RATE_OFF;
+        /* In Mode 1 the engine runs its own periodic cycle; we leave
+         * s_fix_rate untouched so wake doesn't issue a redundant
+         * GPSRESTART.  The cached rate still reflects the user-visible
+         * fix cadence requested via teseo_set_fix_rate(). */
         return true;
     }
-    /* Wake. The chip's LP state machine is sticky: a STANDBYENABLE,1
-     * applied during entry latches the "standby allowed" flag in
-     * Teseo RAM and survives across $PSTMLOWPOWERONOFF,0.  Without
-     * an explicit STANDBYENABLE,0 the next entry attempt either
-     * fails to engage HW standby (engine in partial-active state)
-     * or leaves ACTIVE current ~25 mA below the clean-boot baseline.
-     * Order: clear standby-allow FIRST, then disable LP, then let
-     * teseo_set_fix_rate restart the engine. */
-    (void)send_await("PSTMSTANDBYENABLE,0",
-                     TESEO_RESP_STANDBYEN_OK,
-                     TESEO_RESP_STANDBYEN_ERR,
-                     500);
+    /* Mode 1 exit: just disable LP. No standby-allowed flag to clear
+     * (we never set it).  Chip transitions back to continuous tracking
+     * at whatever rate s_fix_rate currently holds; engine never parked
+     * so no GPSRESTART needed. */
+    return send_await("PSTMLOWPOWERONOFF,0,1",
+                      TESEO_RESP_LOWPOWER_OK,
+                      TESEO_RESP_LOWPOWER_ERR,
+                      1500);
+}
+
+bool teseo_set_cyclic_lowpower(bool on)
+{
+    /* UM2229 §9.1 + §10.2.36 Cyclic Low-Power:
+     *   $PSTMLOWPOWERONOFF,1,<constMask>,0,0,0,1,<dutyPeriod>,0,0,0,0,0,0,0
+     *   ──────────────────────────────────────^─^^^^^^^^^^^^^^─────────^^
+     *                                       dutyEn dutyPeriod   periodicMode=0
+     *
+     * dutyPeriod = 3 s (Table 63 typical values 1/3/5).  EHPE-based
+     * dynamic suspension auto-stops cycling under poor sky (UM2229
+     * §9.1 Table 16) — bench will reveal whether indoor poor coverage
+     * cancels the savings.
+     *
+     * Reply: $PSTMLOWPOWERON / $PSTMLOWPOWERERROR.  Exit is the same
+     * disable form as Mode 1 — $PSTMLOWPOWERONOFF,0,1.
+     */
+    if (on) {
+        return send_await("PSTMLOWPOWERONOFF,1,1,0,0,0,1,3,0,0,0,0,0,0,0",
+                          TESEO_RESP_LOWPOWER_OK,
+                          TESEO_RESP_LOWPOWER_ERR,
+                          1500);
+    }
     return send_await("PSTMLOWPOWERONOFF,0,1",
                       TESEO_RESP_LOWPOWER_OK,
                       TESEO_RESP_LOWPOWER_ERR,

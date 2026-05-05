@@ -49,6 +49,12 @@
 
 /* CTRL3 bitfields */
 #define CTRL3_BATFET_CTRL_MASK (0x3u)     /* bits [1:0] */
+#define CTRL3_BATFET_DLY       (1u << 2)  /* 0=25 ms, 1=12.5 s (POR=1) */
+#define CTRL3_BATFET_WVBUS     (1u << 3)  /* 1 → BATFET reset works while
+                                           * VBUS is present.  Without this
+                                           * bit, BATFET_CTRL=11 is silently
+                                           * ignored when VBUS > UVLO
+                                           * (SLUSEG2D Table 8-6).         */
 
 /* ADC_CTRL value — ADC_EN=1, ADC_RATE=0 (continuous), SAMPLE=00 (12-bit),
  * ADC_AVG=0 (single), reserved bits=0. */
@@ -436,6 +442,33 @@ bool bq25622_set_batfet_mode(bq25622_batfet_mode_t mode)
     if (r >= 0) {
         v = (uint8_t)((v & (uint8_t)~CTRL3_BATFET_CTRL_MASK)
                       | ((uint8_t)mode & CTRL3_BATFET_CTRL_MASK));
+        r = reg_write_u8(bus, REG_CHARGER_CTRL3, v);
+    }
+
+    i2c_bus_release(MOKYA_I2C_POWER);
+    return r >= 0;
+}
+
+bool bq25622_force_sysreset(void)
+{
+    /* Per SLUSEG2D §8.3.9.3 + Table 8-6: with VBUS present + no battery,
+     * BATFET_CTRL=11 (SYSRESET) is ignored unless BATFET_CTRL_WVBUS=1
+     * is set in the same register write.  Adding WVBUS makes the chip
+     * place the converter in HIZ for the duration of tBATFET_RST
+     * (430 ms typ); BATFET_DLY=0 collapses the action delay from
+     * 12.5 s POR default to 25 ms.  Total VSYS-down ≈ 455 ms, then
+     * auto-recovery — ~70× faster than the EN_HIZ + WDT timeout path. */
+    i2c_inst_t *bus = i2c_bus_acquire(MOKYA_I2C_POWER, portMAX_DELAY);
+    if (bus == NULL) return false;
+
+    uint8_t v;
+    int r = reg_read_u8(bus, REG_CHARGER_CTRL3, &v);
+    if (r >= 0) {
+        v = (uint8_t)((v & (uint8_t)~(CTRL3_BATFET_CTRL_MASK
+                                      | CTRL3_BATFET_DLY))
+                      | CTRL3_BATFET_WVBUS
+                      | ((uint8_t)BQ25622_BATFET_SYSRESET
+                         & CTRL3_BATFET_CTRL_MASK));
         r = reg_write_u8(bus, REG_CHARGER_CTRL3, v);
     }
 

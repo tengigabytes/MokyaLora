@@ -30,12 +30,30 @@ extern "C" {
 
 extern volatile uint8_t g_power_state_current;
 
+/* SWD-pokeable injection point. Set non-zero from JLink to drive a
+ * state transition without a physical button press.  wd_task polls
+ * this every 200 ms and clears it once handled.
+ *   1 = enter IDLE  (no-op if already in IDLE)
+ *   2 = enter ACTIVE (no-op if already in ACTIVE)
+ *   3 = toggle (same as a short button click)
+ *   4 = BQ25622 SYSRESET — fast system power-cycle (~455 ms).  Wakes
+ *       any LDO-downstream load (e.g. Teseo VCC on 3.3 V rail) from
+ *       a stuck state.  See bq25622_force_sysreset.
+ *   5 = BQ25622 HIZ — slow fallback path (~40 s recovery via WDT).
+ * Bench / debug only. */
+extern volatile uint8_t g_power_state_swd_request;
+
 /* Registers itself as the power_button click/long-press consumer.
  * Must be called AFTER power_button_init().  Safe to call before the
  * scheduler starts: it only stores a callback pointer.  The callback
  * itself only fires on a user press, by which time lvgl_task has long
  * since brought up the LM27965 backlight. */
 void power_state_init(void);
+
+/* Polls g_power_state_swd_request and dispatches the requested
+ * transition through the same code path as a physical click.  Called
+ * from wd_task on its 200 ms tick.  Cheap when the request flag is 0. */
+void power_state_swd_poll(void);
 
 #ifdef __cplusplus
 } /* extern "C" */

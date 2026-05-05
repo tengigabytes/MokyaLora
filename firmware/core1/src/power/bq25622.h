@@ -98,4 +98,16 @@ bool                     bq25622_set_hiz(bool enabled);
  * Call only when VBUS is present or immediately before intended power-off. */
 bool                     bq25622_set_batfet_mode(bq25622_batfet_mode_t mode);
 
+/* Fast system power-cycle via BATFET SYSRESET with BATFET_CTRL_WVBUS=1
+ * + BATFET_DLY=0 in the same write.  Required because BATFET_CTRL=11
+ * is silently ignored when VBUS is present unless WVBUS is also set
+ * (SLUSEG2D Table 8-6).  Result: converter is placed in HIZ for
+ * tBATFET_RST = 430 ms (typ), MCU brownout-resets, then VSYS auto-
+ * recovers — total ~455 ms vs ~40 s for the EN_HIZ + WDT path.
+ * Use to recover Teseo (or any 3.3 V LDO downstream load) from a
+ * stuck state without manual USB unplug.  Caller should not expect
+ * any code after this to run — MCU loses VDD before the next i-fetch
+ * completes. */
+bool                     bq25622_force_sysreset(void);
+
 #endif /* MOKYA_CORE1_BQ25622_H */

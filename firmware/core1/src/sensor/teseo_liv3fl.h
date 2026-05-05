@@ -320,13 +320,20 @@ bool                         teseo_set_fix_rate(gnss_rate_t rate);
  * RAM; we don't read back to avoid a round-trip). */
 gnss_rate_t                  teseo_get_fix_rate(void);
 
-/* Toggle Standby Periodic low-power mode (UM2229 §10.2.36).  Differs
- * from teseo_set_fix_rate(GNSS_RATE_OFF) which only parks the GNSS
- * engine; this gates the RF / LNA too via $PSTMLOWPOWERONOFF.  The
- * wake-up procedure is plain ASCII NMEA on I2C — same path as enter
- * — no hardware reset required.  Blocks ~1500 ms waiting for
- * $PSTMLOWPOWERON ack.  Returns false on timeout / NMEA error. */
+/* Toggle Active Periodic Mode 1 low-power (UM2229 §10.2.36 + §9.2).
+ * Chip cycles fixes every fix_period; ARM core stays alive in WFI on
+ * RING-osc between fixes — I2C remains responsive on Rev A. Wake by
+ * the same NMEA path. Blocks ~1500 ms for $PSTMLOWPOWERON ack.
+ * Bench (Rev A): IDLE ~33 mA. */
 bool                         teseo_set_full_lowpower(bool on);
+
+/* Toggle Cyclic Low-Power mode (UM2229 §9.1 + §10.2.36 dutyEn=1).
+ * Different family from Periodic — the engine duty-cycles every
+ * tracking channel + baseband, dynamically suspended by EHPE. Mutually
+ * exclusive with periodicMode (Table 63). I2C responsiveness during
+ * dutyOFF portion is not documented; bench-validated separately.
+ * Blocks ~1500 ms for $PSTMLOWPOWERON ack. */
+bool                         teseo_set_cyclic_lowpower(bool on);
 
 /* Diagnostic: send $PSTMGETPAR,11303 and capture the value Teseo reports
  * as its Current CDB 303 (FIX rate period in seconds). Writes a decimal

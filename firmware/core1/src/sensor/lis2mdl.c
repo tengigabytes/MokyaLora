@@ -47,6 +47,8 @@
  *   MD=00 (continuous) → 0b1_0_0_0_00_00 = 0x80 */
 #define CFG_REG_A_PRODUCTION  0x80u
 #define CFG_REG_A_SOFT_RST    0x20u
+/* Idle mode: COMP_TEMP_EN=1 (still required per §8.5), MD=11 (Table 25). */
+#define CFG_REG_A_IDLE        0x83u
 
 /* CFG_REG_B layout (§8.6):
  *   [4]=INT_on_DataOFF [3]=Set_FREQ [1]=OFF_CANC [0]=LPF
@@ -218,6 +220,21 @@ bool lis2mdl_poll(void)
     s_state.i2c_fail_count = 0;
     s_state.online = true;
     return true;
+}
+
+bool lis2mdl_set_active(bool active)
+{
+    if (!s_state.online) return false;
+
+    i2c_inst_t *bus = i2c_bus_acquire(MOKYA_I2C_SENSOR, portMAX_DELAY);
+    if (bus == NULL) return false;
+
+    uint8_t v = active ? CFG_REG_A_PRODUCTION : CFG_REG_A_IDLE;
+    int r = reg_write_u8(bus, REG_CFG_REG_A, v);
+
+    i2c_bus_release(MOKYA_I2C_SENSOR);
+
+    return r >= 0;
 }
 
 const lis2mdl_state_t *lis2mdl_get_state(void)
