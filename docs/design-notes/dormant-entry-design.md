@@ -285,6 +285,53 @@ needs to be added.
 
 ---
 
+## 11. Sprint 2 (lite) Bench Results (2026-05-06)
+
+**Implementation:** single-line `__wfi()` added to Core 0's
+`vApplicationIdleHook` in
+`firmware/core0/meshtastic/variants/rp2350/rp2350b-mokya/variant.cpp`.
+The hook still increments `c0_heartbeat` first (preserves watchdog
+liveness chain), then parks the ARM core.
+
+This is the cheapest version of "Core 0 cooperation" — no IPC
+handshake, no SX1262 sleep, no Meshtastic main-loop pause.  Just
+honour the `yield()` / `delay()` gaps Meshtastic already emits inside
+its main loop by sleeping the CPU instead of busy-looping.
+
+**Bench measurement (Rev A, USB meter):**
+
+| State | Pre-Sprint 2 | Post-Sprint 2 | Δ |
+|---|---|---|---|
+| ACTIVE | 107 mA | 105 mA | −1.9 % |
+| **IDLE** | **44.29 mA** | **42.13 mA** | **−4.9 %** |
+
+The ACTIVE drop reflects ~2 mA of yield()/delay() time inside the
+Meshtastic main loop that previously burned CPU.  No functional
+regression: LoRa stays IRQ-driven, USB CDC and watchdog unaffected,
+mesh latency unchanged because all wake sources interrupt-driven.
+
+**Conclusion:** Sprint 2 (lite) succeeds, delivering the first
+bench-visible saving of the Phase C rollout.  The full IPC-handshake
+SLEEP state (Sprint 3) is still required to drop into the < 5 mA
+target — `__wfi()` in idle hook only saves the gap-time, not the
+85 % of the ACTIVE-loop budget that Meshtastic spends actively
+running.
+
+## 12. Updated IDLE Trajectory
+
+```
+ACTIVE  baseline      107.5 mA
+└─ LCD/LVGL pause       54.98 mA  (-53)
+   └─ GNSS suspend       50.69 mA  (-4)
+      └─ skip sensor poll 45.88 mA  (-5)
+         └─ sensor chip PD 44.29 mA  (-1.6)
+            └─ Core 0 WFI in idle hook   42.13 mA  (-2.16)  ← Sprint 2 (lite)
+```
+
+107.5 → 42.1 mA = **−65.4 mA / −60.8 %** vs original baseline.
+
+---
+
 ## 9. References
 
 - RP2350 datasheet RP-008373-DS-2 §6 POWMAN
