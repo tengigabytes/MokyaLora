@@ -162,6 +162,22 @@ static void on_power_button(power_button_event_t ev, void *ctx)
         }
         break;
     case POWER_BUTTON_EVENT_LONG_PRESS_END:
+        /* Post-SLEEP wake path.  When the device wakes from a SLEEP
+         * cycle that was entered via long-press (case 8), g_pwrbtn_state
+         * is left at PB_LONG_HELD throughout the WFI loop because the
+         * scheduler was suspended and debounce_cb couldn't run.  After
+         * resume, the next release/press cycle fires LONG_PRESS_END
+         * instead of CLICK.  Without this branch, the user taps to
+         * wake but the screen stays off — bad UX.
+         *
+         * Treat LONG_PRESS_END from IDLE as "wake to ACTIVE", same as
+         * a CLICK from IDLE.  Long-press-end from ACTIVE is left as a
+         * no-op — the LONG_PRESS_START handler above already triggered
+         * the SLEEP transition; the matching END is just the user
+         * letting go of the button after the sleep was queued. */
+        if (g_power_state_current == IPC_POWER_IDLE) {
+            enter_active();
+        }
         break;
     }
 }
