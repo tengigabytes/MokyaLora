@@ -1,13 +1,19 @@
 # DORMANT Entry Design (Phase C)
 
-**Status:** active design  
+**Status:** Phase C-1 landed; pivoted to direction A on 2026-05-06.
+See **§17** for the as-built design and end-to-end test data.  Earlier
+sections (§2–§14, §16) are kept as historical context for the design
+exploration; **claims about SX1262 sleep / radio current savings in
+those sections were superseded** when the radio sleep call was removed
+from the 0x8D handler.
+
 **Target:** Production IDLE 44 mA → DORMANT ~150 µA (−290×)  
 **Owner:** Core 1 (state machine), Core 0 (LoRa cooperation)  
 **References:**
 - `docs/requirements/software-requirements.md` §3 (Power FSM spec)
 - `docs/design-notes/firmware-architecture.md` §4.5 (FSM diagram)
 - `docs/design-notes/power-architecture.md` §8.5 (mA budget)
-- `docs/current-state/known-issues.md` H-11 (DORMANT not yet exercised end-to-end)
+- `docs/current-state/known-issues.md` H-11 (Phase C-1 dir-A landed; bench measurement pending)
 - Project memory `project_rp2350_bootrom_resets_core1.md`
 
 ---
@@ -94,9 +100,9 @@ ACTIVE ─60s no key─► IDLE ─5min no wake─► SLEEP
 |---|---|---|
 | **1** | Core-1-only DORMANT validation: peripheral snapshot + WFI loop + GPIO 33 wake. No Core 0 cooperation. | ✓ landed `15200aa` (no bench Δ — Core 1 share too small) |
 | **2 (lite)** | Core 0 `__wfi()` in `vApplicationIdleHook`. No IPC, no main-loop pause. | ✓ landed `671842b` (IDLE 44 → 42 mA) |
-| **3a** | IPC IDs 0x0A / 0x8D / 0x8E + Core 1 IPC-driven entry path. SWD-injected ACK validates Core 1 half. | planned (§13) |
-| **3b** | Core 0 0x8D handler + Meshtastic main-loop pause + SX1262 cold sleep + 0x8E wake. End-to-end SLEEP with bench < 5 mA. | planned (§14) |
-| **4** | Phase C-2: SX1262 warm sleep + DIO1 wake routing + Core 0 fast Rx restore. | deferred |
+| **3a** | IPC IDs 0x0A / 0x8D / 0x8E + Core 1 IPC-driven entry path. SWD-injected ACK validates Core 1 half. | ✓ landed `f912438` (timeout path SWD-verified) |
+| **3b** | Core 0 0x8D handler + Meshtastic main-loop pause + SX1262 cold sleep + 0x8E wake. End-to-end SLEEP with bench < 5 mA. | ✓ landed `e5b9c90` (sub `628bc3f5`); 4 polish commits then **pivoted to dir-A** (`434872d` sub `fd5103217`) — radio sleep dropped, DM delivery preserved. See §17. |
+| **4** | Phase C-2: SX1262 warm sleep + DIO1 wake routing + Core 0 fast Rx restore. | deferred — RX_DUTY_CYCLE option opened by dir-A pivot, see §17 follow-up |
 | **5** | Phase C-3: 5-min IDLE timer + SHIPPING + (optional) IMU WoM. | deferred |
 
 Totals: ~6-7 sessions, mostly Core 0 work from here.
@@ -395,6 +401,17 @@ in IDLE — no harm done.
 
 ## 14. Sprint 3b — Core 0 ACK + main loop pause + SX1262 sleep + bench
 
+> **SUPERSEDED 2026-05-06.** Sprint 3b landed essentially as designed
+> in commit `e5b9c90` (submodule `628bc3f5`), but bench testing showed
+> the SX1262 sleep call dropped peer DMs sent during the SLEEP window.
+> The handler was pivoted to **direction A** in commit `434872d`
+> (submodule `fd5103217`): the `RadioLibInterface::sleep()` /
+> `startReceive()` calls were removed; everything else (IPC handshake,
+> watchdog pause, Core 1 WFI loop, ACK push) was retained.  This
+> section's spec is preserved as historical context — the < 5 mA
+> target it called for is no longer the active acceptance criterion.
+> See §17 for the as-built trade-off table and end-to-end test data.
+
 **Goal:** end-to-end SLEEP state. Long-press PWR (or `swd_request=7`)
 parks both cores. Bench target IDLE 42 mA → < 5 mA.
 
@@ -513,6 +530,13 @@ Rev A board + USB meter + peer node ebe7 (COM7).
 | `9b33c01` | User-facing trigger: `POWER_BUTTON_EVENT_LONG_PRESS_START` from ACTIVE sets `swd_request=8`; new case 8 in `power_state_swd_poll` does `enter_idle()` + `core1_request_dormant_via_ipc()` |
 | `70ce264` | Wake-on-release guard in `core1_dormant_until_pwr_btn`: tracks `was_held_at_entry` via new `power_button_is_pressed_now()`; swallows the release IRQ then waits for the next press edge |
 | `42f7fa5` | Wake-to-ACTIVE post-SLEEP: `LONG_PRESS_END` from IDLE state runs `enter_active()` (the wake press traverses LONG_HELD → LONG_PRESS_END, not the CLICK path, because the FreeRTOS scheduler was suspended throughout the WFI loop) |
+| `87eed84` | Sprint 3 implementation summary doc (this §15) and bench operator runbook |
+| `256fb8f` | SX1262 BUSY-pin sleep proof via SWD (no bench equipment needed) |
+| `57be4df` | SWD case 9/10 instrumentation + IBUS measurement notes (later removed in `380e3b2`) |
+| `d0add30` | (RETRACTED in `e4ca744`) tightening pass on §16 SPSC race claim that was later disproved |
+| `e4ca744` | Retract §16 "SPSC race" claim — root cause was JLink Commander hex-parse default; not a real race |
+| `434872d` (sub `fd5103217`) | **Direction A pivot**: drop `RadioLibInterface::sleep()` from 0x8D handler; radio stays in continuous RX; DMs queue in c0→c1 ring during WFI and drain on wake.  Bench-verified end-to-end with peer ebe7. |
+| `380e3b2` | Cleanup: remove case 9 / 10 SWD instrumentation (dead-weight after dir-A) |
 
 ### SWD validation summary
 
@@ -626,6 +650,16 @@ touching the IPC handshake.
 ---
 
 ## 16. IBUS measurements via BQ25622 ADC (no USB meter)
+
+> **PARTIALLY SUPERSEDED 2026-05-06.** The "IDLE radio in sleep" and
+> "ACTIVE radio in sleep" rows in the ladder table below were measured
+> while the Sprint 3b 0x8D handler still called `lora.sleep(true)`
+> (commits `e5b9c90` / `628bc3f5`).  After the dir-A pivot
+> (`434872d` / `fd5103217`) the radio sleep call was removed, so those
+> states no longer occur in the as-built firmware.  The "ACTIVE radio
+> on" (100 mA) and "IDLE radio on" (38 mA) rows remain valid baselines.
+> The 6 mA radio-sleep delta is preserved here as historical context
+> for the trade-off recorded in §17, not as a current measurement.
 
 `docs/design-notes/dormant-entry-design.md` §15's Sprint 3b acceptance
 listed "USB-meter IBUS in ACTIVE / IDLE / SLEEP" as bench-only work.
