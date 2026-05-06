@@ -12,6 +12,7 @@
 #include "lps22hh.h"
 #include "lsm6dsv16x.h"
 #include "power_button.h"
+#include "sleep_core1.h"
 #include "teseo_liv3fl.h"
 
 #define ACTIVE_TFT_DUTY 0x16u   /* matches lvgl_glue.c boot value */
@@ -192,6 +193,12 @@ void power_state_swd_poll(void)
              * Kept as backup in case SYSRESET path is rejected by a
              * particular chip / silicon revision. */
         (void)bq25622_set_hiz(true);
+        break;
+    case 6: /* Sprint 1 dormant test — Core 1 only, no Core 0 handshake.
+             * Returns when GPIO 33 falling edge wakes the core; we
+             * stay in IPC_POWER_IDLE so the user can re-trigger or
+             * issue swd_request=2 to fully wake to ACTIVE. */
+        (void)core1_dormant_until_pwr_btn();
         break;
     default:
         break;

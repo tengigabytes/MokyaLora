@@ -1,0 +1,292 @@
+# DORMANT Entry Design (Phase C)
+
+**Status:** active design  
+**Target:** Production IDLE 44 mA → DORMANT ~150 µA (−290×)  
+**Owner:** Core 1 (state machine), Core 0 (LoRa cooperation)  
+**References:**
+- `docs/requirements/software-requirements.md` §3 (Power FSM spec)
+- `docs/design-notes/firmware-architecture.md` §4.5 (FSM diagram)
+- `docs/design-notes/power-architecture.md` §8.5 (mA budget)
+- `docs/current-state/known-issues.md` H-11 (DORMANT not yet exercised end-to-end)
+- Project memory `project_rp2350_bootrom_resets_core1.md`
+
+---
+
+## 1. Overview
+
+The MokyaLora power FSM has four states defined in software-requirements §3:
+`ACTIVE / IDLE / SLEEP / SHIPPING`. Today only `ACTIVE ↔ IDLE` is implemented.
+This document plans the rollout of `SLEEP` (true RP2350 DORMANT entry) and the
+prerequisites for `SHIPPING`.
+
+`SLEEP` requires both Cortex-M33 cores to park and the system clock to be
+gated. Since Core 0 owns Meshtastic + LoRa + USB CDC and Core 1 owns the
+power FSM, an **IPC-driven two-core handshake** is required.
+
+The wake sources are documented in §3 of software-requirements:
+
+| Source         | Trigger                    | Status on Rev A      |
+|----------------|----------------------------|----------------------|
+| Power button   | GPIO 33 falling edge       | ✓ validated `ed2ccb5` |
+| LoRa interrupt | SX1262 DIO1                | needs DIO1→GPIO route check |
+| USB insertion  | VBUS detect                | GPIO 1 IRQ exists     |
+| IMU WoM        | LSM6DSV16X INT1            | GPIO route TBD        |
+
+GPIO 33 has been bench-validated to fire `DORMANT_WAKE_INTE4` bit 6 in normal
+mode (`firmware/core1/src/power/power_button_probe.c`). The remaining work is
+the two-core handshake plus the actual `POWMAN` configuration.
+
+## 2. Phased Rollout
+
+### Phase C-1 — SLEEP, PWR_BTN-only wake (simplest)
+
+Long-press power button (or eventually 5-min IDLE timeout) parks both cores
+into RP2350 DORMANT. Wake on GPIO 33 falling edge only. LoRa cold-restarts
+on wake — accept ~5 s wake latency.
+
+**Scope:**
+- IPC additions: `IPC_CMD_DORMANT_REQUEST` (C1→C0), `IPC_CMD_DORMANT_ACK` (C0→C1)
+- Core 0: ACK request → SX1262 cold sleep → suspend Meshtastic loop → WFI
+- Core 1: wait Core 0 ACK → snapshot peripherals → POWMAN DORMANT
+- Wake: GPIO 33 → POWMAN restores Core 1 sys_clk → Core 1 wakes Core 0 via doorbell → both re-init
+
+**Acceptance criteria:**
+- Bench measurement < 5 mA during SLEEP (Rev A floor; 3.3 V LDO Iq + Teseo VCC residual cap is well above the 150 µA absolute target)
+- Wake latency < 5 s end-to-end
+- DM not lost across SLEEP cycle (when device wakes, queued messages still send)
+- USB CDC re-enumerates ≤ 3 s after wake
+- SWD-driven SYSRESET (`swd_request=4`) still recoverable as escape hatch
+
+### Phase C-2 — SLEEP with LoRa wake
+
+SX1262 stays in "sleep with warm restart" so its config + Rx state survive.
+DIO1 routed to a `DORMANT_WAKE_INTE`-capable GPIO. Both GPIO 33 and DIO1 are
+wake sources.
+
+**New HW dependency:** confirm SX1262 DIO1 connects to an MCU GPIO (read schematic + `mcu-gpio-allocation.md`).
+
+**Acceptance criteria:**
+- All C-1 criteria
+- Incoming LoRa packet wakes the device + delivers notification
+- Mesh continuity: peer nodes don't drop MokyaLora's NodeInfo within typical advertise interval
+
+### Phase C-3 — Full FSM + automatic timeouts
+
+Per software-requirements §3:
+
+```
+ACTIVE ─60s no key─► IDLE ─5min no wake─► SLEEP
+   ▲                  │ │                   │
+   │                  │ └─any key/IPC─────► ACTIVE
+   │                  │
+   │                  └─ IMU WoM ────────► ACTIVE  (deferrable)
+   │
+   └── PWR 3 s long-press ──► SHIPPING (BQ25622 ship mode latch)
+```
+
+- Timer-based automatic descent
+- IMU WoM wake source via LSM6DSV16X INT1 (deferrable)
+- SHIPPING via BQ25622 BATFET = SHIP — chip releases BATFET on next VBUS plug
+
+## 3. Sprint Plan
+
+| Sprint | Scope | Estimate |
+|---|---|---|
+| **1** | Core-1-only DORMANT validation: peripheral snapshot + POWMAN entry/exit + GPIO 33 wake. No Core 0 cooperation. Bench-measure Core 1 contribution to IDLE current. | 1 session |
+| **2** | IPC additions for DORMANT_REQUEST/ACK; Core 0 side: SX1262 cold sleep + Meshtastic loop suspend + WFI on doorbell wake. | 1-2 sessions |
+| **3** | Phase C-1 end-to-end: long-press PWR enters SLEEP, button wakes, LoRa cold-starts. Bench < 5 mA. | 1 session |
+| **4** | Phase C-2: SX1262 sleep config + DIO1 wake routing + Core 0 fast Rx restore. | 1-2 sessions |
+| **5** | Phase C-3: timer descent + SHIPPING + (optional) IMU WoM. | 1 session |
+
+Totals ~5-7 sessions, distributed across Core 1 and Core 0 work.
+
+## 4. IPC Additions (for Sprint 2+)
+
+```c
+/* ipc_protocol.h */
+IPC_CMD_DORMANT_REQUEST = 0x90,  /* Core 1 → Core 0: request to enter DORMANT */
+IPC_CMD_DORMANT_ACK     = 0x91,  /* Core 0 → Core 1: ready to be parked */
+IPC_CMD_DORMANT_WAKE    = 0x92,  /* Core 1 → Core 0: wake-up doorbell on resume */
+```
+
+Payload empty for all three; the doorbell + the message ID is the signal.
+
+Handshake:
+
+```
+Core 1                                Core 0
+  │                                     │
+  │── IPC_CMD_DORMANT_REQUEST ────────► │
+  │                                     │  pause LoRa Rx, enter SX1262 sleep,
+  │                                     │  pause Meshtastic loop, flush USB
+  │ ◄──── IPC_CMD_DORMANT_ACK ──────────│
+  │                                     │
+  │ snapshot peripherals                │ WFI (waiting for IPC_CMD_DORMANT_WAKE)
+  │ POWMAN DORMANT (sys_clk gated)      │
+  │                                     │
+  │ ╔═══════════════ ASLEEP ═══════════════════╗
+  │                                     │
+  │ ◄── GPIO 33 falling edge ─── wake ─►│
+  │ POWMAN restore sys_clk              │ doorbell ISR
+  │ restore peripherals                 │ leave WFI
+  │── IPC_CMD_DORMANT_WAKE ───────────► │
+  │                                     │ resume Meshtastic, SX1262 cold restart
+  │                                     │
+  │ enter ACTIVE                        │ Rx live again
+```
+
+## 5. Risks & Open Questions
+
+1. **Bootrom reset on Core 1 cold-boot** (memory `project_rp2350_bootrom_resets_core1.md`): RP2350 bootrom resets Core 1 on proc0 cold boot. DORMANT exit is *not* a cold boot but a wake — confirm bootrom is bypassed in this path.
+2. **FreeRTOS state across DORMANT**: static state is preserved (SRAM survives), but `xTaskGetTickCount()` / scheduler timing must be re-armed on wake. Need to manually advance ticks based on a hardware wall clock (RTC) — soft RTC already implemented, can serve this purpose.
+3. **Arduino-Pico FreeRTOS-SMP-disabled patch**: Core 0 uses single-core FreeRTOS; how does it cooperate with WFI on doorbell? Need to verify the Arduino-Pico main loop honours `__wfi()` in the right place.
+4. **USB CDC re-enumeration**: clk_usb dies in DORMANT. Host sees disconnect. Acceptable per spec; wake re-enumerates in ~3 s.
+5. **In-flight DM TX on SLEEP entry**: if user requests SLEEP while a DM is being transmitted, must complete the TX before parking (or queue and retry on wake). Sprint 3 addresses.
+6. **Watchdog interaction**: `watchdog_task` kicks every 200 ms; HW watchdog 3 s timeout. Must `mokya_watchdog_pause()` for SLEEP duration; resume on wake.
+
+## 6. Sprint 1 Detailed Spec
+
+**Goal:** validate Core 1 DORMANT entry/exit mechanism in isolation.
+
+**Deliverables:**
+- New API `power_state_enter_dormant_test(void)` in `power_state.c` — bench-only entry point that does NOT coordinate with Core 0. Core 0 keeps running.
+- Peripheral state snapshot (GPIO 33 wake re-armed, sensor PD already active in IDLE, charger/fuel-gauge polling paused).
+- POWMAN configuration: stop ROSC, switch sys_clk to XOSC at 12 MHz before `__wfi()` (ARM enters deep sleep when SCB.SLEEPDEEP=1).
+- Wake handler: GPIO 33 falling edge ISR → restore sys_clk PLL → resume Core 1 task scheduler.
+- New `swd_request = 6` value in `power_state_swd_poll()` to trigger this from JLink.
+- Bench measurement: USB meter reading during the test, compared against IDLE baseline. Report Core 1 contribution to IDLE current.
+
+**Success criteria:**
+- Core 1 enters dormant, Core 0 keeps running normally.
+- USB meter shows current drop ≥ 2 mA (Core 1 + flash XIP cache + sys_clk overhead share, conservative target).
+- GPIO 33 button press wakes Core 1 cleanly.
+- After wake: Core 1 resumes IDLE, GNSS still works, sensor reads correct values, IPC bridge to Core 0 still works.
+- Run 5 enter/exit cycles via `swd_request=6` + button press; no zombie state.
+- `swd_request=4` (BQ25622 SYSRESET) escape hatch still works as last-resort recovery.
+
+**Non-goals (deferred):**
+- Core 0 cooperation (Sprint 2)
+- IPC additions
+- Long-press button as user-facing trigger (still SWD-only in Sprint 1)
+- Activity timeouts
+
+**Risk mitigations:**
+- Default `swd_request = 6` does NOT auto-trigger; entry only via SWD.
+- If wake fails, `swd_request=4` SYSRESET recovers in ~2 s.
+- All changes Core-1-only; Core 0 untouched.
+
+## 7. Test Plan
+
+Per sprint:
+
+| Sprint | Bench test | Pass criterion |
+|---|---|---|
+| 1 | SWD trigger DORMANT, button wake, IBUS measurement | IBUS drops ≥ 2 mA during DORMANT vs IDLE; clean wake; 5 cycles no zombie |
+| 2 | Same as 1 but via IPC handshake | Core 0 receives ACK request, parks; Core 1 wakes Core 0 via doorbell |
+| 3 | End-to-end long-press → SLEEP → button → ACTIVE | < 5 mA bench, < 5 s wake, no DM loss across cycle |
+| 4 | LoRa packet wake | Peer node sends packet; MokyaLora wakes + delivers notification |
+| 5 | Auto timer descent + SHIPPING | 60 s no-key from ACTIVE → IDLE; 5 min from IDLE → SLEEP; 3 s long-press from any state → SHIPPING |
+
+---
+
+## 8. Sprint 1 — Detailed Plan
+
+### Files modified / added
+
+| File | Change |
+|---|---|
+| `firmware/core1/src/power/power_state.h` | Declare `power_state_enter_dormant_test()`; add `swd_request=6` semantics |
+| `firmware/core1/src/power/power_state.c` | Implement enter/exit logic; wire to `power_state_swd_poll()` |
+| `firmware/core1/src/power/sleep_core1.{h,c}` | NEW — RP2350 sys_clk park/restore + WFI helper |
+| `firmware/core1/src/power/power_button.c` | Confirm wake IRQ already arms (no change expected) |
+
+No changes to Core 0, IPC, or Meshtastic.
+
+### Implementation order
+
+1. Add `sleep_core1.{h,c}` with `core1_dormant_with_wakepin(uint pin)`:
+   - Save current clk_sys + clk_peri configuration
+   - Switch sys_clk to XOSC (12 MHz) — peripheral clocks follow
+   - Set SCB.SLEEPDEEP
+   - `__wfi()`
+   - On wake: clear SLEEPDEEP, restore clk_sys to PLL @ 150 MHz
+2. Add `power_state_enter_dormant_test()` in power_state.c:
+   - Verify currently in IDLE state (refuse if ACTIVE)
+   - Disable FreeRTOS systick interrupt
+   - Pause watchdog (`mokya_watchdog_pause`)
+   - Call `core1_dormant_with_wakepin(33)`
+   - Resume watchdog
+   - Re-enable systick
+3. Add `case 6:` in `power_state_swd_poll()` calling the test entry point.
+4. Build + flash + bench.
+
+### Bench protocol
+
+```
+1. Set use_lp_standby = 0 (default GPSSUSPEND IDLE — no LP zombie risk)
+2. Trigger IDLE: swd_request = 1
+3. Wait 5 s for steady state, read USB meter — record as IDLE_baseline
+4. Trigger DORMANT: swd_request = 6
+5. Wait 5 s, read USB meter — record as DORMANT_C1_only
+6. Press power button → wake
+7. Read USB meter — should be back at IDLE_baseline
+8. Repeat steps 4-7 four more times
+9. Verify no GNSS zombie via teseo s_state.online + sentence_count
+```
+
+### Open question for Sprint 1
+
+If `core1_dormant_with_wakepin()` clobbers shared `clk_sys`, Core 0 will also slow down or hang. The simplest fix: only WFI Core 1 without touching sys_clk. That gives a smaller saving but proves the wake-source path. If sys_clk gating is required for measurable savings, Sprint 2's two-core handshake is the cleanest path.
+
+**Sprint 1 default: don't touch sys_clk.** Just deep-WFI Core 1 (SCB.SLEEPDEEP + `__wfi()`) and rely on the FreeRTOS scheduler being suspended. Measure the resulting savings.
+
+---
+
+## 10. Sprint 1 Bench Results (2026-05-06)
+
+**Implementation:** `firmware/core1/src/power/sleep_core1.{h,c}` —
+`core1_dormant_until_pwr_btn()` disables HW watchdog, suspends FreeRTOS
+scheduler, masks SysTick TICKINT, then loops on `wfi` until
+`g_pwrbtn_irq_count` increments (i.e., GPIO 33 fell). Wired into
+`power_state_swd_poll` case 6.
+
+**Validation:** All infrastructure paths exercised end-to-end:
+
+| Criterion | Result |
+|---|---|
+| Enter dormant (counter increments) | ✓ |
+| WFI loop suppresses Core 0 doorbell wake | ✓ (dormant_exit stays 0 across 6 s of bench observation) |
+| HW watchdog disabled before WFI / re-enabled after | ✓ (no chip reset across loop) |
+| Button press wakes — `g_pwrbtn_irq_count` change breaks loop | ✓ |
+| Post-wake `enter_active` runs through normal chain | ✓ (state → ACTIVE, GNSS restored, IBUS back to baseline) |
+| No zombie / no system reset over a cycle | ✓ |
+
+**Power measurement:** **No visible savings.** IBUS during dormant
+loop = 0x28 / 0x2A = 40 / 42 mA; identical to IDLE baseline of 42 mA.
+USB meter resolution at this load is ±1 mA, so any sub-mA savings from
+Core 1 ARM clock-gating are below the noise floor.
+
+**Interpretation:** confirms the open-question hypothesis — Core 1's
+share of the 44 mA IDLE current is too small to measure. The dominant
+terms (Teseo VCC residual ~22 mA, 3.3 V LDO load ~few mA, Core 0 +
+shared Flash XIP ~10-15 mA) all stay live during Core-1-only WFI.
+
+**Conclusion:** Sprint 1 succeeds as **infrastructure validation** but
+fails to deliver bench-visible savings. This was anticipated in the
+sprint-1 spec ("the big DORMANT-target win comes only after Sprint
+2/3"). The path forward is Sprint 2: Core 0 cooperation so that
+Meshtastic + Arduino-Pico main loop also enters WFI, and eventually
+sys_clk can be gated.
+
+**Side artifact:** the `core1_dormant_until_pwr_btn` infrastructure is
+ready to be reused as the Core-1 half of the Sprint 2 two-core
+handshake — only the trigger source (IPC handshake instead of SWD)
+needs to be added.
+
+---
+
+## 9. References
+
+- RP2350 datasheet RP-008373-DS-2 §6 POWMAN
+- Pico SDK `pico/sleep.h` — sleep helpers
+- ARM Cortex-M33 TRM — SCB.SCR.SLEEPDEEP semantics

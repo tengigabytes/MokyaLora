@@ -40,6 +40,11 @@ extern volatile uint8_t g_power_state_current;
  *       any LDO-downstream load (e.g. Teseo VCC on 3.3 V rail) from
  *       a stuck state.  See bq25622_force_sysreset.
  *   5 = BQ25622 HIZ — slow fallback path (~40 s recovery via WDT).
+ *   6 = Core 1 dormant test (Sprint 1 of Phase C).  Calls
+ *       core1_dormant_until_pwr_btn() which suspends the FreeRTOS
+ *       scheduler + masks SysTick + WFI until GPIO 33 falling edge.
+ *       Refuses if not currently in IDLE.  See
+ *       docs/design-notes/dormant-entry-design.md.
  * Bench / debug only. */
 extern volatile uint8_t g_power_state_swd_request;
 
