@@ -607,6 +607,179 @@ touching the IPC handshake.
 
 ---
 
+## 16. IBUS measurements via BQ25622 ADC (no USB meter)
+
+`docs/design-notes/dormant-entry-design.md` §15's Sprint 3b acceptance
+listed "USB-meter IBUS in ACTIVE / IDLE / SLEEP" as bench-only work.
+Without a USB meter we can still get a coarse, in-system reading: the
+BQ25622 charger's built-in 12-bit ADC samples VBUS input current
+(`ibus_ma`) once per second, and Core 1's `bq25622_state` snapshot is
+SWD-readable.  This is **not** a substitute for a real USB meter
+(see "Caveats" below) but is enough to establish whether the SX1262
+sleep code path moves the needle at all.
+
+### Instrumentation
+
+`power_state.c` cases 9 and 10 (commit `<this commit>`) push
+`IPC_CMD_DORMANT_REQUEST` and `IPC_CMD_DORMANT_WAKE` directly onto
+the c1→c0 ring without entering Core 1's WFI loop.  This keeps
+`charger_task` running (its 1 Hz I2C poll otherwise stalls when the
+scheduler is suspended for the WFI loop), so SWD reads of
+`bq25622_state.ibus_ma` reflect the chip's most recent ADC sample.
+
+`ibus_ma` is at `0x200540DA` (offset `0x0A` of `bq25622_state` static
+in `bq25622.c`); resolution is 2 mA/LSB per the driver comment at
+`bq25622.c:171`.
+
+### Raw observations (single-sample per stage, BQ25622 ADC)
+
+Each row is one mem16 read at the listed address after a 3 s settle
+(longer than one ADC cycle).  GPIO 28 = SX1262 BUSY; HIGH = chip in
+sleep mode per SX1262 datasheet.
+
+| Stage | `state` | BUSY (GPIO 28) | `ibus_ma` raw | `ibus_ma` decoded |
+|---|---|---|---|---|
+| ACTIVE, radio on | 0 | `0` | `0x0064` | 100 mA |
+| IDLE,   radio on | 1 | `0` | `0x0026` |  38 mA |
+| IDLE,   radio in sleep | 1 | `1` | `0x0020`–`0x0022` | 32–34 mA |
+| ACTIVE, radio in sleep | 0 | `1` | `0x005E` |  94 mA |
+
+Stage transitions:
+
+```
+ACTIVE radio-on        100 mA  (baseline)
+   │── enter_idle()                       (delta -62)
+   ▼
+IDLE radio-on           38 mA
+   │── 0x8D handler: SX1262 sleep()       (delta  -6)
+   ▼
+IDLE radio-in-sleep     32 mA
+   │── enter_active()                     (delta +62)
+   ▼
+ACTIVE radio-in-sleep   94 mA
+```
+
+### What the 6 mA delta is, and is not
+
+Both base states (ACTIVE and IDLE) showed the same `~6 mA` reduction
+when the SX1262 was put through the Sprint 3b 0x8D code path.  The
+delta envelope:
+
+- (observed) The numeric difference between `ibus_ma` samples taken
+  with `BUSY=0` (radio active in RX/standby) vs `BUSY=1` (radio in
+  sleep mode) is `100 - 94 = 6 mA` and `38 - 32 = 6 mA` respectively.
+- (inferred) This `6 mA` envelope is whatever the
+  `SX126xInterface::sleep()` code path turns off, which on this
+  variant is just `setStandby() + lora.sleep(true)` — `HAS_LORA_FEM`
+  is `0` and `SX126X_POWER_EN` is undefined, so neither the FEM
+  sleep path nor a discrete power-enable toggle runs.
+- (NOT verified) The TCXO (DIO3-supplied 1.8 V) state during warm
+  sleep — RadioLib `setSleep(retainConfig=true)` keeps the chip
+  configuration in registers but the TCXO control behaviour wasn't
+  traced.  Could be on or off during sleep.
+- (NOT verified) PE4259 RF switch state — controlled by SX1262 DIO2,
+  no MCU GPIO route.  When the chip sleeps, DIO2 may float; PE4259
+  Iq behaviour in that state isn't characterised.
+- (inferred) Reduced Core 0 ISR activity (no DIO1 RX-done IRQs once
+  the chip stops listening) is included in the envelope.  Magnitude
+  of this contribution wasn't isolated.
+
+So `6 mA` is what the code change moves on this Rev A board, not a
+"SX1262 chip sleep current" number.
+
+### Comparison to the Phase C-1 < 5 mA target — caveat
+
+The < 5 mA target was originally written against an external USB
+meter (see §11 Sprint 2 lite: "44.29 → 42.13 mA bench").  BQ25622
+IBUS reads `38 mA` for the same IDLE state where the USB meter read
+`42 mA` — a `4 mA` measurement-point discrepancy.  Plausible
+sources (not yet broken down):
+
+- BQ25622's own VBUS-side quiescent current is consumed *before* the
+  IBUS sense point, so it's invisible to `ibus_ma` but visible to a
+  USB meter.
+- USB cable / connector I·R drop.
+- ADC offset / gain calibration.
+
+So the "BQ25622 IBUS would need to read `~1 mA` to hit the USB-meter
+`< 5 mA` target" inference assumes the `4 mA` discrepancy stays
+constant across IDLE and SLEEP — that hasn't been verified at the
+SLEEP end of the range.
+
+### Statistical limitations
+
+- Each row above is a **single sample** at one moment.  No averaging,
+  no min/max, no variance estimate.
+- ADC quantum is `2 mA/LSB`, so two readings differing by 2 mA may
+  be the same true current rounded into adjacent buckets.
+- Other GPIO / sensor activity (keypad PIO, LM27965 PWM, USB CDC
+  keepalive) is happening concurrently and could shift the load by
+  a few mA between samples.
+- No statistical test of "are these means significantly different"
+  — `6 mA > 2×LSB` is the only sanity gate.
+
+### Reproducible test harness
+
+Single J-Link script that drives the ladder:
+
+1. `w1 g_power_state_swd_request = 2` → settle 3 s → read `GPIO_IN`
+   bit 28 + `ibus_ma` (ACTIVE radio-on baseline)
+2. `w1 g_power_state_swd_request = 1` → settle 3 s → read (IDLE radio-on)
+3. `w1 g_power_state_swd_request = 9` → repeat 2-3 times to win the
+   ring race (see "Side observation" below) → settle 2 s → read
+4. Repeat 9 if BUSY didn't go HIGH, or fall through to wake
+5. `w1 g_power_state_swd_request = 10` → settle 2 s → read
+6. `w1 g_power_state_swd_request = 2` → settle 3 s → read
+
+### Side observation: c1→c0 ring is not pure SPSC in practice
+
+The case 9/10 instrumentation revealed an existing issue unrelated
+to Sprint 3b but worth recording: the c1→c0 control ring has *more
+than one Core 1 producer*.  Confirmed pushers as of this writing:
+
+- `bridge_task` (cascade PhoneAPI ToRadio + log lines, both push as
+  `IPC_MSG_SERIAL_BYTES` from `IpcSerialStream::write`)
+- `settings_client` (`IPC_CMD_GET/SET/COMMIT_*`)
+- `wd_task` (Sprint 3a/3b: `IPC_CMD_DORMANT_REQUEST/WAKE`)
+
+`ipc_ring_push` is documented as SPSC; concurrent producers can race
+on the head increment and silently overwrite each other's slot.  In
+the IBUS test runs:
+
+- Repeated case 9 pushes (radio-sleep request) sometimes incremented
+  `g_c0_dormant_request_count` only 1× per 3 SWD writes.  (inferred)
+  The losing pushes were overwritten by `bridge_task`'s cascade
+  traffic between my push and the producer's head store.
+- Case 10 (wake) hit this race more often than case 9 — (inferred)
+  because case 10 was issued shortly after case 9 when the ring was
+  already cycling, vs case 9 from a quieter moment.
+
+Not a Sprint 3 regression — the existing settings client and cascade
+client have always shared this ring.  In production the symptom is
+rare-but-nonzero dropped requests; for our SWD smoke testing the
+workaround was "retry case 9/10 a few times until BUSY toggles
+correctly".  Proper fix is a separate piece of work: either add a
+producer-side mutex (acceptable since all producers are FreeRTOS
+tasks, not ISRs) or split into per-producer rings.
+
+### What this measurement does and does not establish
+
+Establishes:
+- The Sprint 3b `0x8D` / `0x8E` code path *does* move the SX1262 chip
+  in and out of sleep mode (BUSY pin toggles correlate exactly).
+- The current draw delta from that path is `> 0` and roughly
+  `6 mA` on Rev A.
+
+Does not establish:
+- Absolute IBUS in SLEEP state vs the USB-meter target.
+- That `6 mA` is repeatable across boards / temperatures / RF env.
+- Whether further savings (Meshtastic loop pause, CPU clock gating,
+  Teseo VCC) close the gap to `< 5 mA`.
+
+These remain bench session work.
+
+---
+
 ## 9. References
 
 - RP2350 datasheet RP-008373-DS-2 §6 POWMAN

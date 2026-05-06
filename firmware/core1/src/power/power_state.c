@@ -7,6 +7,8 @@
 
 #include "bq25622.h"
 #include "ipc_protocol.h"
+#include "ipc_ringbuf.h"
+#include "ipc_shared_layout.h"
 #include "lis2mdl.h"
 #include "lm27965.h"
 #include "lps22hh.h"
@@ -241,6 +243,39 @@ void power_state_swd_poll(void)
              * by hand. */
         if (cur == IPC_POWER_ACTIVE) enter_idle();
         (void)core1_request_dormant_via_ipc();
+        break;
+    case 9: /* Sprint 3b instrumentation — push DORMANT_REQUEST without
+             * entering the WFI loop.  Core 0 receives 0x8D and runs
+             * its full handler (SX1262 sleep + watchdog pause + ACK
+             * push), but Core 1 stays alive so charger_task continues
+             * polling BQ25622 IBUS at 1 Hz.  Use to bench-measure the
+             * radio-sleep current contribution in isolation, by
+             * SWD-reading bq25622 s_state.ibus_ma over time.
+             * Pair with case 10 to wake the radio. */
+        {
+            static uint8_t s_seq9 = 0u;
+            (void)ipc_ring_push(&g_ipc_shared.c1_to_c0_ctrl,
+                                g_ipc_shared.c1_to_c0_slots,
+                                IPC_RING_SLOT_COUNT,
+                                IPC_CMD_DORMANT_REQUEST,
+                                s_seq9++,
+                                NULL,
+                                0u);
+        }
+        break;
+    case 10: /* Sprint 3b instrumentation — push DORMANT_WAKE.  Wakes
+              * the SX1262 from a case-9 isolated sleep without going
+              * through the WFI / pwrbtn path. */
+        {
+            static uint8_t s_seq10 = 0u;
+            (void)ipc_ring_push(&g_ipc_shared.c1_to_c0_ctrl,
+                                g_ipc_shared.c1_to_c0_slots,
+                                IPC_RING_SLOT_COUNT,
+                                IPC_CMD_DORMANT_WAKE,
+                                s_seq10++,
+                                NULL,
+                                0u);
+        }
         break;
     default:
         break;
