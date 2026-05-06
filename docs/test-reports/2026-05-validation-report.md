@@ -205,5 +205,49 @@ Before Rev A → Rev B sign-off, require:
 
 ---
 
-_Report finalised 2026-05-07.  All Phase A/B/C deliverables landed; commit
-pending user review._
+## Addendum 2026-05-07 — M-7b partial + P0-4
+
+After committing the main validation pass (commit `45bcece`), continued
+into M-7b (rewrite the two stale L1 tests):
+
+**M-7b results (commit `5aa95b4`):**
+- `test_l1_notif.py` standalone → **8/8 PASS** (was 3/8)
+- `test_l1_hwdiag_chgctrl.py` standalone → **9/9 PASS** (was 3/9)
+- L1 master suite cross-test ordering — blocked by P0-4 below
+
+**P0-4 — Core 1 lvgl_task boot regression (NEW, requires investigation):**
+
+Surfaced after heavy SWD-inject testing. Symptoms:
+- `s_view_router_active = UINT32_MAX` (initial sentinel value) on a
+  freshly-flashed-and-reset DUT
+- `g_kp_scan_tick` increments at ~210 Hz (keypad scan task alive)
+- Core 1 PC reads `vPortYield` (FreeRTOS scheduler idle) → Core 1 is
+  multitasking, just not progressing lvgl_task past `view_router_init`
+  in `firmware/core1/src/display/lvgl_glue.c:124`
+- USB CDC works (Core 0 + Meshtastic responds to `--info`)
+- `xFreeBytesRemaining ≈ 3 KB` matches expected post-task-create heap
+- Same firmware md5 (`a6196b1723b4a844765e442086aa4768`) booted cleanly
+  at session start and produced the entire B1–B4 PASS run above
+
+This is environmentally triggered. Hypotheses:
+1. PSRAM corruption from heavy testing (lvgl_task may be reading garbage
+   when initialising widget pool from PSRAM bss)
+2. LVGL init blocked on something — display SPI bus contention, or a
+   mutex held by another task
+3. View_registry populate / view_router_init internal state corruption
+
+Recommended next-session investigation:
+1. Halt Core 1 explicitly while symptoms persist; dump lvgl_task PSP +
+   walk frames via SWD to see exactly where it's parked
+2. Add a `volatile uint32_t g_lvgl_init_stage` breadcrumb counter inside
+   lvgl_task that increments at each milestone (display init done,
+   buffers set, view_router_init entered, view_router_init returned)
+3. Compare PSRAM contents (especially the area used by view widget LRU)
+   between fresh good boot vs. wedged boot — checksum a fixed range
+4. Try a hard power cycle (unplug + replug USB) — softer reset paths
+   like `r;g` may not clear the trigger condition
+
+Tracked as **P0-4** in `known-issues.md` and **TODO_NEXT** HIGH.
+
+_Report finalised 2026-05-07.  Validation pass committed at `45bcece`;
+M-7b + P0-4 trace at `5aa95b4`._
