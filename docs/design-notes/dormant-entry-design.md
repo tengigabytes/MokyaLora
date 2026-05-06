@@ -517,6 +517,37 @@ Negative path (no ACK injected): `g_dormant_ack_timeout` increments,
 `g_dormant_request_sent` increments, no chip-level wedge, state stays
 in IDLE.
 
+### SX1262 BUSY-pin sleep proof (no bench equipment)
+
+The Sprint 3b 0x8D handler ends with `RadioLibInterface::instance->sleep()`
+which calls `SX126xInterface::sleep()` → `lora.sleep(true)` (warm sleep).
+Whether the chip *actually* transitions can be verified directly via SWD
+without an oscilloscope or current meter: SX1262 datasheet says the BUSY
+pin goes HIGH while the chip is in sleep mode.  BUSY is wired to RP2350
+GPIO 28 (`SX126X_BUSY` in `variant.h`); SWD reads bit 28 of `SIO_GPIO_IN`
+at `0xD0000004`.
+
+Measured across one SLEEP cycle (commit `87eed84`'s same harness, with
+GPIO_IN samples added):
+
+| Stage | `SIO_GPIO_IN @ 0xD0000004` | bit 28 (BUSY) | Chip state |
+|---|---|---|---|
+| Pre-sleep (RX/standby) | `0x02AC48C1` | `0` | awake |
+| Mid-sleep (`c0_pending=1`) | `0x12A208C1` | `1` | **SLEEP** ✓ |
+| Post-wake (`c0_pending=0`) | `0x02A208C1` | `0` | awake (RX restored by `startReceive()`) |
+
+Sleep ↔ wake `XOR = 0x10000000` — only bit 28 toggles between the
+SLEEP and post-wake samples; the other bit changes between pre-sleep
+and post-wake are keypad scan PIO outputs and sensor lines fluctuating
+across time, unrelated to the radio.  This proves both legs of the
+SPI handshake (`lora.sleep(true)` actually ran on the chip; the wake
+`startReceive()` actually woke it again).
+
+Caveat: this only proves chip mode transitioned correctly.  Actual
+current draw — the `< 5 mA` Phase C-1 target — still needs a USB
+meter at the bench.  But it removes the "did sleep() even reach the
+chip?" uncertainty entirely.
+
 ### Bench operator runbook (next session at the bench)
 
 **Live current measurement:**
