@@ -52,7 +52,9 @@
 | S-1~S-6, S-8~S-12 | `settings/settings_tree` + `settings/settings_keys` | ✅ | 19 groups / ~119 keys（B3 + T2.4 + S-7.10 Phase 1：Device / LoRa / Position / Power / Display / Channel / Owner / Security + Telemetry / Neighbor / RangeTest / DetectSnsr / CannedMsg / Ambient / Paxcounter / StoreForward / Serial / ExtNotif / RemoteHW 含 available_pins[]），cascade `FR_TAG_MODULE_CONFIG` walk-down decoder + cache 已上（commits `9cf76a4` / `35e2c21`） |
 | S-7 模組索引 | `modules_index_view` | ✅ | 10-page module sub-page index + deep-link（commit `a6c4a46`） |
 | S-X 模板 A/B/C/D | `template_enum/number/text/toggle` | ✅ | enum (`828a253`)、toggle (`ba55cf9`)、number (`9f8b032`)、text (`62b3091`) |
-| Z-1~Z-3 SOS | ⏳ | 未實作 | 前置：power button driver、極簡低電狀態機 |
+| Z-1~Z-3 SOS | ⏳ | 未實作 | Power button driver ✅ landed (H-1, commit `ed2ccb5`).剩餘前置：SOS view 設計、`power_button_set_callback()` 接到 SOS app launch、IPC_CMD_POWER_STATE 路由、極簡低電狀態機 |
+| Notification settings | `notification.{c,h}` + HW Diag NOTIF page | ✅ | Phase 8 (`5a0a392`)：DnD / Quiet Hours / per-conv override、LFS persist `/.notif.bin`、vib_motor 驅動 |
+| Wall-clock / Time page | `wall_clock.{c,h}` + SysDiag time page | ✅ | Phase 9：UTC + TZ offset、LFS persist `/clock.bin`、GNSS 同步 toggle |
 | 字型 | `mie_font.{c,h}` + `font_test_view` | ✅ | MIEF v1 / Unifont sm 16 |
 
 > **更新慣例**：每次有 Core 1 view 完成或重命名時，本表需同步更新。狀態欄使用 ✅ 完成 / ✅ 部分 / 🔄 進行中 / ⏳ 未實作。

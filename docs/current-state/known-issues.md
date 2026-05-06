@@ -1,7 +1,8 @@
 # Known Issues
 
-Last updated: 2026-05-02.
+Last updated: 2026-05-07 (post-validation pass).
 Active bugs and limitations that are not yet fixed.
+Validation report: `docs/test-reports/2026-05-validation-report.md`.
 
 ---
 
@@ -46,6 +47,8 @@ evidence demands it.
 | — | GNSS-based RTC sync not automatic (manual toggle only) | wall_clock, gps_task | Planned for Phase 9c when GNSS outdoor fix available |
 | — | B3-P4 ModuleConfig 15 keys not end-to-end tested | settings_view, ipc_config_handler | Functional path exists; SWD regression missing |
 | — | cascade FR_TAG_MODULE_CONFIG walk-down deferred | phoneapi_decode | Falls back to IPC GET path; 4 ModuleConfig groups affected |
+| H-15 | L1 suite tests `test_l1_notif.py` + `test_l1_hwdiag_chgctrl.py` stale | Test scripts (firmware OK) | HW Diag UI refactor in commit `904eb71` (2026-05-03) replaced LEFT/RIGHT page-cycle with 3×5 grid menu. Tests still cycle RIGHT expecting `g_hw_diag_cur_page` to advance; it only updates inside `enter_page()`. Also CHARGE_CTRL page index moved 11→12 after GNSS sub-pages were added. Suite drops from 7/7 to 5/7 tests, 56→45 criteria. **Firmware behaviour validated correct via `test_rtt_uxnav.py` 2026-05-07.** Fix tracked as **TODO M-7b**. |
+| — | UI design charter missing BACK semantic | `docs/ui/00-design-charter.md` | BACK from any app returns to BOOT_HOME (id=0), not the launcher modal. This is intentional (launcher auto-closes on app entry) but undocumented. Discovered by `test_rtt_uxnav.py`. Tracked as TODO C-1. |
 
 ---
 

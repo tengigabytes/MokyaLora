@@ -13,6 +13,7 @@ Navigation guide for the `docs/` tree.
 | Current MIE LRU accuracy + known gaps | `current-state/mie-status.md` |
 | Active bugs and unverified items | `current-state/known-issues.md` |
 | Upcoming work, prioritised | `TODO_NEXT.md` |
+| Latest validation test results | `test-reports/2026-05-validation-report.md` |
 | System specs, operating modes, mandatory HW rules | `requirements/system-requirements.md` |
 | Full BOM, power tree, GPIO map | `requirements/hardware-requirements.md` |
 | Driver needs, UI/UX, IME requirements (WHAT) | `requirements/software-requirements.md` |

@@ -226,7 +226,19 @@ Must verify selected NAND part has a true low-power standby. Budget 10–50 µA 
 
 ### 8.3 Dormant Current Estimate Summary
 
-#### DORMANT with LoRa wake (SX1262 sleep warm-start, DIO1 wake)
+> **PARTIALLY SUPERSEDED 2026-05-06 (dir-A pivot).** The "DORMANT with
+> LoRa wake" scenario below assumed SX1262 in warm-sleep with DIO1
+> wake.  Bench testing showed peer DMs sent during the SLEEP window
+> were lost (radio in sleep can't decode RF or fire DIO1), so the
+> 0x8D handler was pivoted to **direction A** in commit `434872d`:
+> SX1262 stays in continuous RX during the WFI window, MCU savings
+> only.  The "0.6 µA SX1262 Sleep" row is no longer the active path;
+> it is retained as a **Rev B target** for `Phase C-2 RX_DUTY_CYCLE`
+> (TODO_NEXT M-9b), which would partially restore radio savings while
+> keeping DM wake.  See `dormant-entry-design.md` §17 for the as-built
+> trade-off table.
+
+#### DORMANT with LoRa wake (SX1262 sleep warm-start, DIO1 wake) — superseded by dir-A; Rev B target
 
 3.3 V rail must stay ON for SX1262 VBAT.
 

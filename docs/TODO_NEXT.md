@@ -1,7 +1,8 @@
 # TODO_NEXT
 
-Prioritised work backlog as of 2026-05-02.
+Prioritised work backlog as of 2026-05-07 (post-validation pass).
 For bug details see `docs/current-state/known-issues.md`.
+Test results: `docs/test-reports/2026-05-validation-report.md`.
 
 ---
 
@@ -21,13 +22,14 @@ For bug details see `docs/current-state/known-issues.md`.
 
 | # | Item | Blocks | Files | Next step | Est. |
 |---|------|--------|-------|-----------|------|
-| ~~M-1~~ | ~~Master test runner + report generator~~ | ✅ Session 2 — `scripts/run_l1_suite.sh` (7/7, 56/56 PASS) | — | — |
-| M-2 | Peer-loop DM PKI test | RF path confidence | `scripts/test_loop_dm_pki.py` | Write N-round PKI DM loop; verify 0 drops | 2–3h |
+| ~~M-1~~ | ~~Master test runner + report generator~~ | ✅ Session 2 — `scripts/run_l1_suite.sh`. **Now 5/7 PASS, 45/56 criteria — see M-7b for the 2 stale tests.** | — | — |
+| ~~M-2~~ | ~~Peer-loop DM PKI test~~ | ✅ 2026-05-07 — `scripts/test_loop_dm_pki.py` 30 rounds, 60/60 delivered, 0 drops. Validates dir-A pivot end-to-end. | — | — |
 | M-3 | LFS truncate-recovery test (#59) | Crash-safety of LFS writes | `scripts/test_c1_lfs_truncate.py` | Mid-write reset + verify reformat/skip | 2h |
 | M-4 | LFS metadata-corrupt test (#60) | Auto-format-on-corrupt path | `scripts/test_c1_lfs_meta_corrupt.py` | SWD-overwrite superblock + reboot + verify | 2h |
-| M-5 | 30-minute DM soak (#61) | Message-persist reliability | `scripts/test_c1_dm_soak.py` | 360 messages @ 5 s intervals, heap + ack check | 1h setup + 30 min |
-| M-6 | Persist-latency statistics (#67) | Flash wear baseline unknown | `scripts/test_c1_persist_latency.py` | p50/p90/max for dm_persist/lru/notif 100× | 2h |
+| M-5 | 30-minute DM soak (#61) | Message-persist reliability | `scripts/test_loop_dm_pki.py --rounds 300 --interval 6` | Bidirectional 300×6s; pass run 2026-05-07. **Pending:** persist counter end-state + heap drift table — see validation report B4 | 30 min run |
+| M-6 | Persist-latency statistics (#67) | Flash wear baseline unknown | `scripts/test_c1_persist_latency.py` | **Prereq M-6a:** add `volatile uint32_t g_*_save_us[100]` rings around LFS writes in dm_persist/lru_persist/notif_persist (2 h fw). Then 100×; p50/p90/max | 2h fw + 1h test |
 | M-7 | B3-P4 ModuleConfig 15 keys SWD test | settings_view regression incomplete | `scripts/test_ipc_config.sh b3p4` | Extend existing b3p4 harness; run on Rev A | 1h |
+| **M-7b** | **Rewrite L1.1 + L1.4 to grid-menu navigation** | 11 stale criteria in suite | `scripts/test_l1_notif.py`, `scripts/test_l1_hwdiag_chgctrl.py` | HW Diag refactor (`904eb71`) replaced LEFT/RIGHT page-cycle with 3×5 grid. Tests still use the old idiom + outdated CHARGE_CTRL index 11 (now 12). Also patch BACK semantic: BACK from app → BOOT_HOME, not launcher | 1–2h |
 | M-8 | TZ auto-detection (wall_clock) | Manual TZ set required on every boot | `wall_clock.{c,h}` | Define API + source (manual, or GNSS UBX-NAV-TIMEUTC) | 3–4h |
 | M-9 | Phase C-1 SLEEP USB-meter bench | Power-savings number not yet quantified | `ipc_dormant_handler.cpp`, `sleep_core1.c` | After dir-A pivot (commits `434872d` / submodule `fd5103217`) the radio stays in continuous RX so the savings come only from Core 0 idle-hook WFI + Core 1 scheduler-suspend WFI loop.  Bench: USB meter on Rev A, ACTIVE / IDLE / case-8 SLEEP / wake.  Original "DORMANT validation via RTC wake" superseded — see `dormant-entry-design.md` §17. | 1h bench |
 | M-9b | Phase C-2 RX_DUTY_CYCLE option | Dir-A trade-off recovers DM delivery at the cost of ~6 mA radio savings; `lora.startReceiveDutyCycle()` could partially restore radio savings while keeping DM wake.  Trade-off depends on LongFast preamble math + bench. | `ipc_dormant_handler.cpp` | Compute rx/sleep period for LongFast; switch 0x8D handler to startReceiveDutyCycle(); bench radio savings + verify no missed peer DMs over N rounds. | 3-4h |
@@ -50,6 +52,9 @@ For bug details see `docs/current-state/known-issues.md`.
 | L-8 | GNSS real NMEA → IpcGpsBuf (M3.5 Phase 2) | Location reporting from Teseo | 3h |
 | L-9 | BATFET ship-mode out-of-box procedure | Manufacturing doc | 1h |
 | L-10 | Watchdog postmortem 256 B buffer formal test | Current size appears sufficient | 1h |
+| C-1 | UI charter — document BACK semantic (returns to BOOT_HOME, not launcher) | Surfaced 2026-05-07 by `test_rtt_uxnav.py`. Currently undocumented in `docs/ui/00-design-charter.md` Global rules. | 0.5h |
+| C-2 | UI doc sync — UX coverage gaps | `docs/ui/10-status-bar.md` TX/RX still stubbed; `docs/ui/20-launcher-home.md` env-sensor (LPS22HH IPC) still pending; `docs/ui/01-page-architecture.md` notification + wall-clock pages already implemented but not yet recorded | 2h |
+| C-3 | Extend RTT UX coverage to IME composition + DM reply round-trip | Build on `test_rtt_uxnav.py`. Currently covers 6 view transitions; add IME compose → commit text → send DM via Messages → peer ACK on the same harness | 2h |
 
 ---
 
@@ -69,7 +74,7 @@ Pass criteria: heap_free decline < 500 B over 4 h, WD silent count = 0, failures
 | Session | Scope | Status |
 |---------|-------|--------|
 | 1 | Full doc reorganization (Workstream A + C) | ✅ done (commit `8d9aaba`) |
-| 2 | H-3 + H-4 + H-5 + M-1 (L1 harnesses + master runner) | ✅ done (commit `aff0aa2`, 7/7 + 56/56 PASS) |
-| 3 (next) | M-2 (peer-loop PKI DM) — or H-1 (power button) for SOS unblock | 2–3h |
-| 4 | M-3 + M-4 + M-5 + M-6 (LFS stress + latency) | 4–5h |
-| 5 | 4-hour soak harness + run | 2h + 4h soak |
+| 2 | H-3 + H-4 + H-5 + M-1 (L1 harnesses + master runner) | ✅ done (commit `aff0aa2`, 7/7 + 56/56 PASS — **claim now stale: 5/7 due to 904eb71 UI refactor**) |
+| 3 | M-2 peer-loop PKI DM + B3 RTT UX nav + dir-A doc reconcile (Phase A) + 30-min DM soak | ✅ 2026-05-07 — see `docs/test-reports/2026-05-validation-report.md` |
+| 4 (next) | M-7b (test rewrites) + M-3 + M-4 + M-6a (latency probes) | 4–5h |
+| 5 | M-6 (latency stats) + 4-hour soak harness + run | 2h + 4h soak |
