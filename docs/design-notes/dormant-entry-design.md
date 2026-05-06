@@ -731,81 +731,74 @@ Single J-Link script that drives the ladder:
 5. `w1 g_power_state_swd_request = 10` → settle 2 s → read
 6. `w1 g_power_state_swd_request = 2` → settle 3 s → read
 
-### Side observation: c1→c0 ring has multiple producers — race is structurally possible (not directly proven to be the case-10 cause)
+### Side observation: c1→c0 ring multi-producer (structural review only)
 
-**Verified (by grep on `firmware/core1/`):**
+**Original claim retracted (2026-05-06):** an earlier draft of this
+section asserted that the case 10 (`0x8E`) wake pushes were being
+silently dropped by an SPSC race — pointing at the c1→c0 ring's
+multi-producer pattern as the cause.  Direct SWD investigation
+(slot-by-slot dump of all written slots, ring head deltas before /
+after each push, `s_seq10` static counter readback) found no `0x8E`
+in any slot AND no increment of the case 10 sequence counter.  Root
+cause was a **JLink Commander hex-parsing artifact in the test
+script**: `w1 0x20079720 10` writes the byte `0x10` (= 16), not
+decimal 10, because JLink Commander parses the value argument as
+hex by default.  `swd_request = 16` is out of the 1..10 dispatch
+range, so the case 10 body was simply never reached and `0x8E` was
+never pushed.
 
-The c1→c0 control ring is pushed from at least four call sites in
-four distinct FreeRTOS task contexts:
+After fixing the script to write `0x0A` explicitly (decimal 10):
+
+| Counter | Before case-10 (`0x0A`) | After |
+|---|---|---|
+| `c1_to_c0_ctrl.head` | 13 | 14 (+1, push happened) |
+| `s_seq10` (case 10 push counter) | 0 | 1 |
+| `g_c0_dormant_wake_count` (Core 0) | 0 | 1 |
+| `g_c0_dormant_pending` | 1 | 0 |
+| GPIO 28 (SX1262 BUSY) | 1 (asleep) | 0 (awake) |
+
+Every counter advances exactly as designed.  No drops.
+
+**What is still true (structural, source-verified, not a bug
+report):**
+
+The c1→c0 control ring has 4 distinct task-context producers in
+the codebase:
 
 | Producer | TU | Task context |
 |---|---|---|
 | CDC OUT pass-through | `m1_bridge/src/main_core1_bridge.c:664` | `bridge_task` |
-| Cascade PhoneAPI ToRadio | `src/phoneapi/phoneapi_tx.c:47` | caller of `phoneapi_tx_send` (varies) |
-| Settings UI client | `src/settings/settings_client.c:36/59/71` | UI / `ime_task` etc. |
-| Power state SWD poll | `src/power/power_state.c:257/271` (case 9/10) | `wd_task` |
-| Dormant WFI wake | `src/power/sleep_core1.c:127/165` | `wd_task` |
+| Cascade PhoneAPI ToRadio | `src/phoneapi/phoneapi_tx.c:47` | varies (UI / cascade encode caller); `phoneapi_tx` wraps its own pushes in `s_tx_lock` |
+| Settings UI client | `src/settings/settings_client.c:36/59/71` | UI / ime_task |
+| Power state SWD poll | `src/power/power_state.c` (cases 8, 9, 10) and `src/power/sleep_core1.c` (case 7/8 wake push) | `wd_task` |
 
-`phoneapi_tx.c` takes its own `s_tx_lock` mutex around its pushes,
-which serialises *its own* callers — but it does NOT serialise
-against settings_client / wd_task / bridge_task pushes.
+`ipc_ring_push` (`firmware/shared/ipc/ipc_ringbuf.c`) is documented
+SPSC and does no internal locking.  `phoneapi_tx`'s `s_tx_lock`
+serialises only its own re-entrants, not against the other three
+producers.  Two truly-concurrent producers loading the same `head`
+would both write to `slots[head % N]` (last writer wins; the other
+push silently lost).
 
-`ipc_ring_push` (`firmware/shared/ipc/ipc_ringbuf.c`) does:
+There is **no observed instance** of this happening in the code I
+have run.  It is a structural / code-review concern only.  If the
+production traffic ever bursts hard enough that two task-context
+producers preempt mid-push, drops could occur silently.  Possible
+remediations (any one suffices):
 
-```c
-const uint32_t head = ctrl->head;       // plain load (SPSC assumes single producer)
-... write slots[head % N] ...
-__atomic_store_n(&ctrl->head, head + 1u, __ATOMIC_RELEASE);
-```
+- Producer-side mutex for c1→c0 pushes (a 4-byte FreeRTOS mutex
+  wrapping ipc_ring_push for this ring; cheap; safe because all
+  producers are tasks not ISRs).
+- Per-producer ring (one ring per concern: cascade, settings,
+  CDC, power).
+- Document the SPSC contract more loudly in the header and adopt
+  a single-funnel pattern (all producers post to a per-producer
+  queue drained by one dedicated pusher task).
 
-Two producers loading the same `head` and racing on the slot write
-+ head store would: (a) both write to the same slot index — last
-writer wins, the other push is silently lost; (b) advance head by
-only `+1` total instead of `+2`.  This is structurally possible
-given the producer set above.
-
-**Observed (during the case 10 IBUS test):**
-
-After 3 case-10 SWD writes:
-
-- `c1_to_c0_ctrl.head == tail == 6` — ring drained, no overflow.
-- `g_c0_dormant_wake_count == 0` — Core 0 wake handler never ran.
-- Slot 5 (the most-recently-written slot before head advanced to 6)
-  contained `msg_id = 0x06` (`IPC_MSG_SERIAL_BYTES`) with payload
-  starting `94 C3 00 02 ...` — a Meshtastic stream-protocol frame.
-  That is **not** a `0x8E` from my case 10 push.
-
-**(inferred, NOT proven)**: My case-10 `0x8E` pushes were overwritten
-by concurrent `IPC_MSG_SERIAL_BYTES` pushes from another producer
-(cascade or the bridge_task CDC OUT path) before Core 0 popped them.
-This explanation is consistent with the slot contents and the
-multi-producer setup, but I did not capture a `head` value
-mid-race or instrument the producers to log push order, so an
-alternative explanation cannot be ruled out — for example:
-
-- Core 0 might pop a message whose msg_id != 0x8E got mis-routed
-  (not consistent with the disassembly check at
-  `mokya_handle_ipc_command + 0x4e`, but the binary's actual runtime
-  dispatch wasn't traced via SWD).
-- Some path on Core 0 might be advancing the c1→c0 tail without
-  invoking the dispatcher — not aware of any such path, but not
-  exhaustively searched.
-
-What's safe to conclude:
-
-- The c1→c0 ring **API contract (SPSC) is not honoured by current
-  callers** — the multi-producer set is observable in the source.
-  This is a real defect (or design gap) regardless of whether it
-  actually caused the case-10 misses.
-- The case-10 misses are **consistent with** an SPSC race but not
-  uniquely diagnosed.
-
-Not a Sprint 3 regression — the multi-producer pattern predates this
-work (settings + cascade + bridge already shared it).  Proper
-investigation: instrument every push site with a per-producer
-counter so future drops can be attributed; then either add a
-producer-side mutex (acceptable — all producers are FreeRTOS tasks,
-no ISR producers) or split into per-producer rings.
+None of these are required by Sprint 3 and the case 10 incident
+that motivated this section was an invalid measurement.  The note
+is kept in the design doc so a future contributor sees the producer
+set documented and won't be surprised if a stress workload later
+exposes a real race.
 
 ### What this measurement does and does not establish
 
