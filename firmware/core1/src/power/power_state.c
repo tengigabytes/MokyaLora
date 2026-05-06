@@ -150,8 +150,16 @@ static void on_power_button(power_button_event_t ev, void *ctx)
         }
         break;
     case POWER_BUTTON_EVENT_LONG_PRESS_START:
-        /* Reserved for power menu / SOS — no behaviour yet so the
-         * driver can land without the UI side being ready. */
+        /* Phase C Sprint 3b user-facing SLEEP trigger.  Only meaningful
+         * from ACTIVE — long-press from IDLE is treated as no-op so a
+         * user that just woke from SLEEP and accidentally over-holds
+         * doesn't get re-slept.  Defer the heavy work (state transition
+         * + IPC handshake + WFI loop) to wd_task by setting the same
+         * flag the SWD-poke path uses; running it here would block the
+         * FreeRTOS timer-service task. */
+        if (g_power_state_current == IPC_POWER_ACTIVE) {
+            g_power_state_swd_request = 8u;
+        }
         break;
     case POWER_BUTTON_EVENT_LONG_PRESS_END:
         break;
@@ -207,6 +215,15 @@ void power_state_swd_poll(void)
              * g_dormant_ack_received++ to unblock the wait loop, or
              * the call returns false after DORMANT_ACK_TIMEOUT_MS
              * with g_dormant_ack_timeout++. */
+        (void)core1_request_dormant_via_ipc();
+        break;
+    case 8: /* Sprint 3b user-triggered SLEEP.  Auto-handles the
+             * ACTIVE → IDLE precondition before the IPC handshake.
+             * Wired up by on_power_button(LONG_PRESS_START) below
+             * and equally usable from a SWD harness for end-to-end
+             * tests that don't want to manage the state precondition
+             * by hand. */
+        if (cur == IPC_POWER_ACTIVE) enter_idle();
         (void)core1_request_dormant_via_ipc();
         break;
     default:

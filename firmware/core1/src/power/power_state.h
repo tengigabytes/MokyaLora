@@ -52,7 +52,15 @@ extern volatile uint8_t g_power_state_current;
  *       SWD-writing g_dormant_ack_received), then enters the WFI
  *       loop and pushes DORMANT_WAKE on resume.  Refuses if not
  *       currently in IDLE.
- * Bench / debug only. */
+ *   8 = Sprint 3b user-triggered SLEEP.  Auto enter_idle() if
+ *       currently ACTIVE, then runs the case 7 IPC handshake.
+ *       This is the path POWER_BUTTON_EVENT_LONG_PRESS_START sets
+ *       — see on_power_button() — so a real long-press on the
+ *       PWR button from the ACTIVE screen reaches SLEEP without
+ *       the user having to short-click to IDLE first.
+ * Bench / debug only (cases 4-7) — case 8 is the user-facing path
+ * but also useful for end-to-end SWD harness tests that don't want
+ * to drive the state precondition by hand. */
 extern volatile uint8_t g_power_state_swd_request;
 
 /* Registers itself as the power_button click/long-press consumer.
