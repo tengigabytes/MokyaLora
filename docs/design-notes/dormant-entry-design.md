@@ -90,26 +90,34 @@ ACTIVE ─60s no key─► IDLE ─5min no wake─► SLEEP
 
 ## 3. Sprint Plan
 
-| Sprint | Scope | Estimate |
+| Sprint | Scope | Status |
 |---|---|---|
-| **1** | Core-1-only DORMANT validation: peripheral snapshot + POWMAN entry/exit + GPIO 33 wake. No Core 0 cooperation. Bench-measure Core 1 contribution to IDLE current. | 1 session |
-| **2** | IPC additions for DORMANT_REQUEST/ACK; Core 0 side: SX1262 cold sleep + Meshtastic loop suspend + WFI on doorbell wake. | 1-2 sessions |
-| **3** | Phase C-1 end-to-end: long-press PWR enters SLEEP, button wakes, LoRa cold-starts. Bench < 5 mA. | 1 session |
-| **4** | Phase C-2: SX1262 sleep config + DIO1 wake routing + Core 0 fast Rx restore. | 1-2 sessions |
-| **5** | Phase C-3: timer descent + SHIPPING + (optional) IMU WoM. | 1 session |
+| **1** | Core-1-only DORMANT validation: peripheral snapshot + WFI loop + GPIO 33 wake. No Core 0 cooperation. | ✓ landed `15200aa` (no bench Δ — Core 1 share too small) |
+| **2 (lite)** | Core 0 `__wfi()` in `vApplicationIdleHook`. No IPC, no main-loop pause. | ✓ landed `671842b` (IDLE 44 → 42 mA) |
+| **3a** | IPC IDs 0x0A / 0x8D / 0x8E + Core 1 IPC-driven entry path. SWD-injected ACK validates Core 1 half. | planned (§13) |
+| **3b** | Core 0 0x8D handler + Meshtastic main-loop pause + SX1262 cold sleep + 0x8E wake. End-to-end SLEEP with bench < 5 mA. | planned (§14) |
+| **4** | Phase C-2: SX1262 warm sleep + DIO1 wake routing + Core 0 fast Rx restore. | deferred |
+| **5** | Phase C-3: 5-min IDLE timer + SHIPPING + (optional) IMU WoM. | deferred |
 
-Totals ~5-7 sessions, distributed across Core 1 and Core 0 work.
+Totals: ~6-7 sessions, mostly Core 0 work from here.
 
-## 4. IPC Additions (for Sprint 2+)
+## 4. IPC Additions (for Sprint 3)
+
+The IPC numbering convention in `ipc_protocol.h` reserves the 0x0x range
+for Core 0 → Core 1 notifications and the 0x8x range for Core 1 → Core 0
+commands. The dormant handshake follows that convention:
 
 ```c
 /* ipc_protocol.h */
-IPC_CMD_DORMANT_REQUEST = 0x90,  /* Core 1 → Core 0: request to enter DORMANT */
-IPC_CMD_DORMANT_ACK     = 0x91,  /* Core 0 → Core 1: ready to be parked */
-IPC_CMD_DORMANT_WAKE    = 0x92,  /* Core 1 → Core 0: wake-up doorbell on resume */
+IPC_MSG_DORMANT_ACK     = 0x0A,  /* Core 0 → Core 1: ready to be parked */
+IPC_CMD_DORMANT_REQUEST = 0x8D,  /* Core 1 → Core 0: request to enter DORMANT */
+IPC_CMD_DORMANT_WAKE    = 0x8E,  /* Core 1 → Core 0: wake-up doorbell on resume */
 ```
 
 Payload empty for all three; the doorbell + the message ID is the signal.
+
+Earlier drafts of this document used 0x90/0x91/0x92 — that breaks the
+direction-encoded numbering and was never landed in the header.
 
 Handshake:
 
@@ -329,6 +337,146 @@ ACTIVE  baseline      107.5 mA
 ```
 
 107.5 → 42.1 mA = **−65.4 mA / −60.8 %** vs original baseline.
+
+---
+
+## 13. Sprint 3a — IPC handshake + Core 1 trigger (Core 1 only)
+
+**Goal:** wire Sprint 1's `core1_dormant_until_pwr_btn()` infrastructure to
+an IPC-driven entry path, validated independently from Core 0 by injecting
+a fake ACK via SWD. Lands the IPC IDs (§4) and the Core 1 state machine
+without touching Meshtastic.
+
+### Files modified / added
+
+| File | Change |
+|---|---|
+| `firmware/shared/ipc/ipc_protocol.h` | Add `IPC_MSG_DORMANT_ACK = 0x0A`, `IPC_CMD_DORMANT_REQUEST = 0x8D`, `IPC_CMD_DORMANT_WAKE = 0x8E`. All header-only (payload_len = 0). |
+| `firmware/core1/src/power/sleep_core1.{h,c}` | New `core1_request_dormant_via_ipc()`: pushes 0x8D on the c1→c0 cmd ring, spins on `g_dormant_ack_received` (with timeout), then enters the existing `core1_dormant_until_pwr_btn()` body. On wake, pushes 0x8E. New SWD-observable counters: `g_dormant_request_sent`, `g_dormant_ack_received`, `g_dormant_wake_sent`, `g_dormant_ack_timeout`. |
+| `firmware/core1/src/ipc/ipc_dispatch.c` (or wherever 0x0x messages dispatch) | Add 0x0A handler: set `g_dormant_ack_received = 1`. |
+| `firmware/core1/src/power/power_state.c` | New `swd_request = 7` calls `core1_request_dormant_via_ipc()`. Keep `swd_request = 6` (Sprint 1 path, no IPC) as the SWD-only control. |
+
+### Test protocol
+
+Until Sprint 3b is in place, Core 0 will receive 0x8D but won't reply.
+The Core 1 path is validated by SWD-injecting the ACK:
+
+```
+1. swd_request = 1                       # enter IDLE (Sprint 1 prereq)
+2. swd_request = 7                       # send 0x8D, start ACK wait
+3. SWD: write g_dormant_ack_received=1   # simulate Core 0 ACK
+4. Verify g_core1_dormant_enter_count++  # entered the WFI loop
+5. Press PWR button                      # wake
+6. Verify g_core1_dormant_exit_count++ and g_dormant_wake_sent++
+7. Verify state == ACTIVE, GNSS / sensors / IPC bridge all healthy
+8. Repeat 1-7 four more times — no zombie state
+```
+
+ACK timeout: if Core 0 never replies (Sprint 3b not landed), the request
+returns false after ~500 ms with `g_dormant_ack_timeout++`. Caller stays
+in IDLE — no harm done.
+
+### Acceptance criteria
+
+- 5 enter/exit cycles via SWD-injected ACK, all clean
+- 0x8D + 0x8E observable on Core 0 RTT (just logged, not handled in 3a)
+- ACK timeout path verified by NOT injecting the ACK once
+- Sprint 1's `swd_request = 6` SWD-only path still works (regression check)
+
+### Non-goals
+
+- Core 0 handler for 0x8D / 0x8E (Sprint 3b)
+- SX1262 sleep (Sprint 3b)
+- Meshtastic main-loop pause (Sprint 3b)
+- Long-press PWR as user trigger (Phase C-3)
+- Bench current measurement — no Core 0 cooperation, expect no Δ
+
+---
+
+## 14. Sprint 3b — Core 0 ACK + main loop pause + SX1262 sleep + bench
+
+**Goal:** end-to-end SLEEP state. Long-press PWR (or `swd_request=7`)
+parks both cores. Bench target IDLE 42 mA → < 5 mA.
+
+### Files modified / added
+
+| File | Change |
+|---|---|
+| `firmware/core0/meshtastic/src/mesh/RadioLibInterface.cpp` (or `SX126xInterface`) | Expose `enterColdSleep()` / `wakeColdRestart()`. Cold sleep = `setSleep(false /* warmStart */, 0)` since Sprint 3 doesn't need fast Rx restore. Sprint 4 (Phase C-2) will switch to warm sleep + DIO1 wake. |
+| `firmware/core0/.../variants/rp2350b-mokya/ipc_dormant_handler.cpp` (NEW) | Handler for 0x8D: ① wait `RadioLibInterface::isSending()` false (≤ 200 ms timeout) ② `enterColdSleep()` ③ `mokya_watchdog_pause()` ④ flush USB CDC tx ⑤ set `s_dormant_pending = 1` ⑥ push 0x0A ACK on c0→c1 data ring. Handler for 0x8E: clear `s_dormant_pending`, `wakeColdRestart()`, `mokya_watchdog_resume()`. |
+| `firmware/core0/.../variants/rp2350b-mokya/variant.cpp` | Wrap Meshtastic's `loop()` body: when `s_dormant_pending` is true, skip the loop body and go straight to `__wfi()`. Doorbell from Core 1 (carrying 0x8E) is the wake source. |
+| `firmware/core0/.../ipc_dispatch_table.cpp` (or however 0x8x dispatches) | Register the 0x8D / 0x8E handlers. |
+| `firmware/core1/src/power/sleep_core1.c` | Drop the SWD-injected-ACK fallback once Core 0 path is real; keep the timeout for safety. |
+
+### End-to-end flow
+
+```
+Core 1                                Core 0
+  │ swd_request=7 (or long-press PWR)   │
+  │── 0x8D DORMANT_REQUEST ───────────► │ ipc_dormant_handler
+  │                                     │   ① wait isSending() false (≤ 200 ms)
+  │                                     │   ② SX1262 enterColdSleep()
+  │                                     │   ③ mokya_watchdog_pause()
+  │                                     │   ④ flush USB CDC
+  │                                     │   ⑤ s_dormant_pending = 1
+  │ ◄──── 0x0A DORMANT_ACK ─────────────│   ⑥ push ACK
+  │                                     │
+  │ wait g_dormant_ack_received         │ next loop() top → skip body
+  │ mokya_watchdog_pause()              │ idle hook WFI (Sprint 2 lite)
+  │ vTaskSuspendAll() + WFI loop        │
+  │                                     │
+  │ ╔═══════════════ ASLEEP ═══════════════════╗
+  │   only ARM core IRQs running              │
+  │                                     │
+  │ ◄── GPIO 33 falling edge ────       │ (no effect on Core 0)
+  │ exit WFI loop, restore SysTick      │
+  │ xTaskResumeAll()                    │
+  │ mokya_watchdog_resume()             │
+  │── 0x8E DORMANT_WAKE ──────────────► │ doorbell ISR wakes Core 0 from WFI
+  │                                     │   clear s_dormant_pending
+  │                                     │   SX1262 wakeColdRestart()
+  │                                     │   mokya_watchdog_resume()
+  │ enter_active                        │ Meshtastic loop() runs again
+  │ → ACTIVE state                      │ → Rx live, USB re-enumerates
+```
+
+### Bench validation (peer ebe7 on COM7)
+
+| Test | Pass criterion |
+|---|---|
+| IBUS during SLEEP | < 5 mA (from 42 mA IDLE baseline) |
+| Wake latency: PWR press → USB CDC re-enumerated | < 5 s |
+| DM continuity: peer sends DM during SLEEP → wake | inbox shows DM after wake |
+| 5 sleep/wake cycles | no zombie, no chip reset, GNSS sentence_count keeps advancing across cycles |
+| Sleep entered while a TX is in flight | TX completes before sleep, peer ACK observed |
+| `swd_request=4` SYSRESET emergency exit | still recoverable |
+| Watchdog | no spurious reset across the SLEEP duration |
+
+### Risks (ordered by severity)
+
+1. **In-flight LoRa TX:** SX1262 `setSleep` mid-TX corrupts the air frame. Mitigation: spin-wait `isSending()` in the 0x8D handler, with a 200 ms cap. If still TX-busy at cap, NAK the request (return 0x0A with payload byte = 1 = BUSY) and Core 1 retries later.
+2. **Watchdog:** both cores' heartbeat increments stop during SLEEP. `mokya_watchdog_pause()` must cover the full window on both sides; `g_c0_heartbeat` / `g_c1_heartbeat` deltas across SLEEP must not look like a hang. Confirm `mokya_watchdog_pause` is exported (Core 0 may not currently have a public API).
+3. **USB CDC re-enumeration:** host sees disconnect; the cascade PhoneAPI client on Core 1 must not panic. Reuse the reboot path's USB-down handling if it already exists (check `tud_disconnect()` callers).
+4. **Doorbell shared IRQ (memory `project_sio_irq_bell_shared.md`):** SIO_IRQ_BELL is shared across all 32 doorbell bits. Both Core 0's wake-from-WFI ISR and Core 1's IPC ISR must explicitly clear their own bit and re-arm without consuming the other's notification.
+5. **Bootrom Core 1 reset (memory `project_rp2350_bootrom_resets_core1.md`):** Sprint 3 wakes via interrupt — *not* a cold boot, so bootrom should not run. Sprint 4+ (true POWMAN DORMANT with sys_clk gating) will need to revalidate.
+6. **Stale FreeRTOS ticks:** `xTaskGetTickCount()` doesn't advance during the WFI loop. Tasks with absolute timeouts (TX retry, `vTaskDelayUntil`) may misbehave on wake. Mitigation: walk `xTaskGetTickCount()` forward by the elapsed wall-clock delta from soft RTC after `xTaskResumeAll()`.
+
+### Acceptance criteria
+
+All bench tests pass + the IDLE trajectory ladder gets a new bottom rung:
+
+```
+            └─ Core 0 WFI in idle hook   42.13 mA  ← Sprint 2 (lite)
+               └─ SLEEP (full handshake)   < 5 mA  ← Sprint 3b target
+```
+
+### Non-goals (deferred to Phase C-2 / C-3)
+
+- POWMAN DORMANT entry (sys_clk gating) — current Sprint 3 leaves clk_sys live
+- DIO1 LoRa wake — Sprint 4
+- 5-min IDLE → SLEEP timer — Sprint 5
+- IMU WoM wake — Sprint 5
+- SHIPPING state via BQ25622 BATFET — Sprint 5
 
 ---
 
