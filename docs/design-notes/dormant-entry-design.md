@@ -480,6 +480,102 @@ All bench tests pass + the IDLE trajectory ladder gets a new bottom rung:
 
 ---
 
+## 15. Sprint 3 Implementation Status (2026-05-06)
+
+The Sprint 3 code is fully landed; only the live-bench USB current
+measurement remains, which can only be done at the bench with the
+Rev A board + USB meter + peer node ebe7 (COM7).
+
+### Code commits
+
+| Commit | Scope |
+|---|---|
+| `f912438` | Sprint 3a: IPC IDs 0x0A / 0x8D / 0x8E; Core 1 `core1_request_dormant_via_ipc()`; bridge_task ACK dispatch arm; SWD `swd_request=7` |
+| `e5b9c90` (sub `628bc3f5`) | Sprint 3b Core 0: `ipc_dormant_handler.cpp` with TX-wait + SX1262 warm sleep + watchdog pause + ACK push (0x8D handler) and clear-pending + startReceive + watchdog resume (0x8E handler) |
+| `9b33c01` | User-facing trigger: `POWER_BUTTON_EVENT_LONG_PRESS_START` from ACTIVE sets `swd_request=8`; new case 8 in `power_state_swd_poll` does `enter_idle()` + `core1_request_dormant_via_ipc()` |
+| `70ce264` | Wake-on-release guard in `core1_dormant_until_pwr_btn`: tracks `was_held_at_entry` via new `power_button_is_pressed_now()`; swallows the release IRQ then waits for the next press edge |
+| `42f7fa5` | Wake-to-ACTIVE post-SLEEP: `LONG_PRESS_END` from IDLE state runs `enter_active()` (the wake press traverses LONG_HELD → LONG_PRESS_END, not the CLICK path, because the FreeRTOS scheduler was suspended throughout the WFI loop) |
+
+### SWD validation summary
+
+End-to-end one-shot J-Link harness, both case 7 (precondition-strict, IDLE → SLEEP)
+and case 8 (auto-IDLE, ACTIVE → IDLE → SLEEP):
+
+```
+Pre-state   : state = ACTIVE/IDLE, all dormant counters = 0
+Trigger     : w1 g_power_state_swd_request = 7 (or 8)
+After 0.7-1.5 s :
+  Core 0  request_count=1, ack_pushed=1, pending=1, busy_count=0
+  Core 1  request_sent=1, ack_received=1, enter_count=1, exit_count=0
+SWD wake    : w4 g_pwrbtn_irq_count = 1
+After 0.5 s :
+  Core 1  exit_count=1, wake_sent=1
+  Core 0  wake_count=1, pending=0
+```
+
+Negative path (no ACK injected): `g_dormant_ack_timeout` increments,
+`g_dormant_request_sent` increments, no chip-level wedge, state stays
+in IDLE.
+
+### Bench operator runbook (next session at the bench)
+
+**Live current measurement:**
+
+1. USB-meter on the upstream USB-C input.  Record IBUS in ACTIVE
+   (~107 mA pre-Sprint 2 / ~105 mA post), IDLE (~42 mA post Sprint
+   2 lite), and SLEEP (target < 5 mA).
+2. Drive transitions via SWD initially: `swd_request=8` from ACTIVE
+   should land us in SLEEP; SWD-bump `g_pwrbtn_irq_count` to wake
+   without touching hardware.
+3. Then validate the real button path: hold PWR > 1.5 s from ACTIVE,
+   release, observe IBUS holds at SLEEP level (verifies wake-on-
+   release guard 70ce264).  Tap PWR — IBUS should jump back to
+   ACTIVE level (verifies LONG_PRESS_END wake 42f7fa5).
+4. Repeat the press/release cycle 5 times to look for any zombie
+   GNSS / sensor / IPC state.  GNSS `sentence_count` (SWD-readable
+   via teseo state) should keep advancing across cycles.
+
+**DM continuity (peer ebe7 on COM7):**
+
+1. Establish PKI (`scripts/nodeinfo_request.py` both directions —
+   see CLAUDE.md "DM testing — PKI sync after every flash").
+2. Enter SLEEP via long-press.
+3. From peer: `python -m meshtastic --port COM7 --sendtext "post-sleep test" --dest '!538eebe7'`
+4. Wait ≥ 30 s, wake the device.
+5. Verify the DM lands in the inbox after wake.
+   - If MISSED: SX1262 sleep dropped the in-air frame; need to add a
+     buffer / queue.  Document for Sprint 4 (Phase C-2 warm sleep
+     + DIO1 wake).
+   - If DELIVERED: Sprint 3b acceptance closed.
+
+**Watchdog liveness across SLEEP:**
+
+Both `c0_heartbeat` and `c1_heartbeat` stop advancing during SLEEP.
+`mokya_watchdog_pause()` is called by the 0x8D handler on Core 0;
+Sprint 1's `core1_dormant_until_pwr_btn` directly disables the HW
+watchdog before WFI.  Verify by SWD-reading both heartbeat counters
+before and after a SLEEP/wake cycle: pre-sleep they should be
+ticking; mid-sleep they're paused; post-wake they resume.  No
+HW watchdog reset should fire across the cycle.
+
+**If bench shows IBUS still well above 5 mA:**
+
+The two most likely contributors:
+
+- Meshtastic main loop continues to run on Core 0, doing periodic
+  TX/RX/NodeDB tick work even with SX1262 asleep.  Mitigation: add
+  a top-of-loop check that early-returns when `g_c0_dormant_pending`
+  is set, putting Core 0 into pure WFI for the SLEEP duration.
+- Teseo VCC residual (~22 mA in IDLE per H-14 measurements).  Sprint
+  3 inherits the IDLE-state Teseo handling (GPSSUSPEND on Rev A).
+  Going lower requires the Rev B WAKEUP routing (see
+  `project_teseo_lp_first_entry_quirk.md`).
+
+Either of these can be addressed in a follow-up commit without
+touching the IPC handshake.
+
+---
+
 ## 9. References
 
 - RP2350 datasheet RP-008373-DS-2 §6 POWMAN

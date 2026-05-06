@@ -1,6 +1,6 @@
 # Firmware Status
 
-Last updated: 2026-05-04. Authoritative for current phase and commit state.
+Last updated: 2026-05-06. Authoritative for current phase and commit state.
 For full narrative history see `docs/archive/phase2-log.md`.
 
 ---
@@ -38,6 +38,14 @@ For full narrative history see `docs/archive/phase2-log.md`.
 | Phase 4.3 | HW Diag charge-control page (EN_CHG/HIZ/WD/SYSRESET) | ✅ Done | — |
 | H-1 probe | GPIO 33 wake-source validation (button HW + IRQ + INTE4) | ✅ Done | `ed2ccb5` |
 | H-1 | Power button driver (debounce + long-press, dormant_irq armed) | ✅ Done | — |
+| Phase C-1 Sprint 1 | Core 1 dormant infrastructure (WFI loop, scheduler suspend, watchdog gate) | ✅ Done | `15200aa` |
+| Phase C-1 Sprint 2 (lite) | Core 0 idle-hook WFI (gap-time savings, IDLE 44 → 42 mA) | ✅ Done | `671842b` |
+| Phase C-1 Sprint 3a | IPC IDs 0x0A / 0x8D / 0x8E + Core 1 IPC-driven SLEEP entry | ✅ Done | `f912438` |
+| Phase C-1 Sprint 3b | Core 0 dormant IPC handlers + SX1262 warm sleep + watchdog pause | ✅ Done | `e5b9c90` |
+| Phase C-1 Sprint 3b | Long-press PWR → SLEEP wiring (case 8 dispatch) | ✅ Done | `9b33c01` |
+| Phase C-1 Sprint 3b | Wake-on-release guard in WFI loop | ✅ Done | `70ce264` |
+| Phase C-1 Sprint 3b | Wake-to-ACTIVE post-SLEEP via LONG_PRESS_END | ✅ Done | `42f7fa5` |
+| Phase C-1 Sprint 3b | Live USB-meter bench (target IDLE 42 → < 5 mA) | ⏳ Pending | bench session |
 
 ---
 
