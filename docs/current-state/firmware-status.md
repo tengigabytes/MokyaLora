@@ -46,6 +46,7 @@ For full narrative history see `docs/archive/phase2-log.md`.
 | Phase C-1 Sprint 3b | Wake-on-release guard in WFI loop | ✅ Done | `70ce264` |
 | Phase C-1 Sprint 3b | Wake-to-ACTIVE post-SLEEP via LONG_PRESS_END | ✅ Done | `42f7fa5` |
 | Phase C-1 Sprint 3b | Live USB-meter bench (target IDLE 42 → < 5 mA) | ⏳ Pending | bench session |
+| Phase C-1 dir-A pivot | Drop SX1262 sleep from dormant handler (peer DM delivery preserved) | ✅ Done | submodule `fd5103217` |
 
 ---
 

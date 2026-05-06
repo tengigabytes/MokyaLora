@@ -478,6 +478,24 @@ All bench tests pass + the IDLE trajectory ladder gets a new bottom rung:
 - IMU WoM wake — Sprint 5
 - SHIPPING state via BQ25622 BATFET — Sprint 5
 
+### Direction-A pivot (2026-05-06)
+
+§14 originally called for `RadioLibInterface::instance->sleep()` in the
+0x8D handler, saving radio current at the cost of dropping any peer
+DMs sent during the SLEEP window.  Direct test on Rev A confirmed the
+trade-off cost: with warm sleep, MokyaLora's app layer never saw peer
+DMs (the chip can't decode RF or fire DIO1 while in warm sleep).
+
+Investigation of upstream Meshtastic on nRF52 / RP2040 / ESP32 found
+they take the opposite trade-off: keep SX1262 in continuous RX, save
+power on the MCU side via `mainDelay.delay()` + idle-hook WFI.  DMs
+naturally wake the MCU through the existing chain (DIO1 IRQ → RadioLib
+ISR → queue push → mainDelay.interruptFromISR → main task unblock).
+
+Sprint 3b was pivoted to "direction A": drop the radio sleep call,
+keep the IPC handshake + Core 1 WFI loop infrastructure.  See §17
+for the test data and final trade-off table.
+
 ---
 
 ## 15. Sprint 3 Implementation Status (2026-05-06)
@@ -818,8 +836,87 @@ These remain bench session work.
 
 ---
 
+## 17. Direction-A end-to-end test (2026-05-06)
+
+After the radio-sleep call was removed from `ipc_dormant_handler.cpp`'s
+0x8D handler (commit `fd5103217` in the submodule), end-to-end DM-during-
+WFI delivery was bench-verified on Rev A with peer ebe7 on COM7.
+
+### Test sequence
+
+1. Force ACTIVE state via `swd_request = 0x02`.  Verify state, BUSY=0.
+2. Trigger case 8 (`swd_request = 0x08`): `enter_idle()` →
+   `core1_request_dormant_via_ipc()` → 0x8D push → 0x0A ACK → Core 1
+   enters `core1_dormant_until_pwr_btn()` WFI loop.  Wait 3 s.
+3. Pre-DM SWD snapshot — confirm:
+   - `GPIO_IN bit 28 = 0` (radio still in RX, NOT slept)
+   - `g_c0_dormant_pending = 1`
+   - `c0_dormant_request_count`, `ack_pushed` both incremented
+   - `c1_dormant_enter_count` incremented; `exit_count = 0`
+   - c0→c1 ring `head == tail` (drained)
+4. Send DM from peer with `--ack`:
+   `python -m meshtastic --port COM7 --sendtext "queued during WFI ..." --dest '!b15db862' --ack`
+5. Post-DM SWD snapshot — observe:
+   - Peer reports `Received an ACK` within 5 s (vs ~10 s implicit-relay
+     ACK previously seen during radio sleep).
+   - c0→c1 ring head advanced by 3 (DM frame + routing ACK + telemetry).
+   - Tail unchanged (`bridge_task` is frozen because Core 1 scheduler is
+     suspended in the WFI loop).
+   - Ring `overflow` counter unchanged — no drops.
+6. SWD-bump `g_pwrbtn_irq_count` to break the WFI loop.  Wait 4 s.
+7. Post-wake SWD snapshot — observe:
+   - `c1_exit_count = 1`, `wake_sent = 1`
+   - `c0_dormant_wake_count = 1`, `c0_pending = 0`
+   - c0→c1 ring `head == tail` (Core 1's `bridge_task` drained the
+     queued frames out via USB CDC after wake).
+8. MokyaLora's USB CDC listener captured the queued DM on the host side:
+
+```
+_onTextReceive payload: "queued during WFI 1778055756"
+  fromId: '!538eebe7'  →  toId: '!b15db862'
+  pkiEncrypted: True   rxSnr: 10.75 dB   rxRssi: -34 dBm
+  hopStart: 3, hopLimit: 3   (direct, no relay)
+```
+
+App-layer reception confirmed across the SLEEP window — DM payload
+decrypted, PKI verified, no loss.
+
+### Final trade-off table (Rev A, BQ25622 IBUS)
+
+| Behaviour | Sprint 3b warm sleep (reverted) | Direction A (current) |
+|---|---|---|
+| Radio current saved when SLEEP entered | ~6 mA (single sample, ±2 mA quantum) | 0 mA |
+| Peer DM during SLEEP — application-layer reception | LOST (chip not listening) | DELIVERED (queued in c0→c1, drained on wake) |
+| Peer-side ACK | implicit relay ACK only | end-to-end mesh-layer ACK from MokyaLora |
+| Watchdog liveness across SLEEP | paused via `mokya_watchdog_pause()` | unchanged (still paused) |
+| Core 1 scheduler-suspend WFI loop | entered | entered (unchanged) |
+| Core 0 idle-hook WFI (Sprint 2 lite) | active | active (unchanged) |
+
+The Sprint 3 IPC handshake (DORMANT_REQUEST / ACK / WAKE) and the
+`core1_dormant_until_pwr_btn()` WFI loop are kept intact — they remain
+the coordination mechanism for "Core 1 is about to suspend its
+scheduler, please pause the watchdog liveness chain" even without the
+radio sleep.
+
+### Open follow-up (not Sprint 3 scope)
+
+- DM-wake-screen UX: queued DM sits in the ring until user manually
+  wakes via PWR button.  For phone-style UX (vibrate/notify on
+  incoming DM even while screen off), the WFI loop's exit condition
+  would need to also accept a doorbell-driven flag set by Core 0's
+  cascade RX path.  Not implemented; design choice deferred.
+- Phase C-2 (Sprint 4) RX_DUTY_CYCLE: `SX126x::startReceiveDutyCycle`
+  exists in RadioLib (chip-level periodic sniff/sleep, fires DIO1 on
+  packet detection).  Could partially restore radio savings while
+  preserving DM wake.  Bench numbers TBD.
+
+---
+
 ## 9. References
 
 - RP2350 datasheet RP-008373-DS-2 §6 POWMAN
 - Pico SDK `pico/sleep.h` — sleep helpers
 - ARM Cortex-M33 TRM — SCB.SCR.SLEEPDEEP semantics
+- Meshtastic main loop sleep mechanism: `src/main.cpp:1210` (`loopCanSleep` weak default returns true; `mainDelay.delay()` blocks main task until interrupted by ISR via `mainDelay.interruptFromISR()`)
+- nRF52 reference impl for "MCU sleeps, radio in continuous RX" pattern: `src/platform/nrf52/main-nrf52.cpp:146` (`loopCanSleep`)
+- SX1262 RX duty cycle (RadioLib): `startReceiveDutyCycle(rxPeriod, sleepPeriod)` — datasheet §13.1.7
