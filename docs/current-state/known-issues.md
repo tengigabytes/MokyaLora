@@ -11,6 +11,7 @@ Validation report: `docs/test-reports/2026-05-validation-report.md`.
 | ID | Summary | Affected component | Workaround | Tracking |
 |----|---------|-------------------|-----------|---------|
 | P0-2 | Intermittent HardFault (not yet reproduced under stress) | Core 1 FreeRTOS scheduler? | 64-word stack snapshot infra in place; wait for natural trigger | `project_p0_2_pending.md` |
+| P0-4 | Core 1 lvgl_task boot regression — `view_router_init` not reached after fresh flash | LVGL boot path in `firmware/core1/src/display/lvgl_glue.c:124` | Surfaced 2026-05-07 during M-7b test rework. SWD shows `s_view_router_active = UINT32_MAX` (initial sentinel) and `g_kp_scan_tick` incrementing (keypad task alive), but Core 1 PC sits in `tu_fifo_read` and the lvgl_task never completes `view_router_init`. **No known reliable repro yet** — same firmware (md5 `a6196b1723b4a844765e442086aa4768`) booted cleanly at start of session and was used for the validation report's PASS results. Investigation steps: 1) capture lvgl_task stack via SWD halt + bt to see where it's parked; 2) check `lvgl_init` trace point; 3) compare boot pre-vs-post heavy SWD-inject session; 4) check whether display init / SPI bus contention on shared `i2c1` mutex is starving lvgl_task. Tracked in next session as P0-4. |
 
 ---
 

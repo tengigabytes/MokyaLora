@@ -96,25 +96,43 @@ def main():
         if swd.read_u32(a_inject) != KEYI_MAGIC:
             print("  [FAIL] inject magic wrong"); sys.exit(2)
 
-        # Get to launcher → HWDiag → NOTIF page.
-        if swd.read_u32(a_active) != 1:
-            press_release(swd, a_inject, KEY_FUNC, settle_ms=300)
+        # First unwind any nested page state. BACK×3 covers: leaf page →
+        # menu mode → launcher exit → boot home — robust to whatever the
+        # previous test left behind.
+        for _ in range(3): press_release(swd, a_inject, KEY_BACK, settle_ms=200)
+
+        # Get to launcher → HW Diag entry. FUNC opens the launcher modal
+        # from any view; UP×4+LEFT×4 normalises to top-left; DOWN×3 + OK
+        # selects HW Diag (row 3 col 0 of launcher 3×4 grid).
+        press_release(swd, a_inject, KEY_FUNC, settle_ms=300)
         for _ in range(4): press_release(swd, a_inject, KEY_UP)
         for _ in range(4): press_release(swd, a_inject, KEY_LEFT)
         for _ in range(3): press_release(swd, a_inject, KEY_DOWN)
         press_release(swd, a_inject, KEY_OK, settle_ms=400)
 
-        # Cycle RIGHT until on NOTIF page.
-        for _ in range(20):
-            page = swd.read_mem(a_diag_p, 1)[0]
-            if page == NOTIF_PAGE: break
-            press_release(swd, a_inject, KEY_RIGHT, settle_ms=200)
+        # HW Diag opens in MENU mode. Cursor restores to the LAST
+        # visited cell (s.cur_page is preserved), so normalise to (0,0)
+        # before navigating to the target.
+        for _ in range(6): press_release(swd, a_inject, KEY_UP, settle_ms=80)
+        for _ in range(4): press_release(swd, a_inject, KEY_LEFT, settle_ms=80)
+        # NOTIF is page 13 → grid (row 4 col 1). DOWN×4 + RIGHT moves
+        # cursor; OK enters the page (commit `904eb71`, 2026-05-03).
+        # Use longer settle on the cursor moves so LVGL grid focus
+        # repaints land before the next event is consumed.
+        for _ in range(4): press_release(swd, a_inject, KEY_DOWN, settle_ms=200)
+        press_release(swd, a_inject, KEY_RIGHT, settle_ms=300)
+        press_release(swd, a_inject, KEY_OK, settle_ms=500)
         if not expect("on NOTIF page", swd.read_mem(a_diag_p, 1)[0],
                       NOTIF_PAGE): fails += 1
 
+        # `s_notif.cur_row` lives in PSRAM and is NOT reset between page
+        # entries — previous test runs (or this one's row-4 DM cycle)
+        # may leave the cursor mid-page. Normalise to row 0 (Master).
+        for _ in range(15): press_release(swd, a_inject, KEY_UP, settle_ms=80)
+
         # ── Test 1: Master toggle ──────────────────────────────────────
         master_before = swd.read_mem(a_master, 1)[0]
-        # cur_row defaults to 0 = Master. Press OK to toggle.
+        # cur_row now at 0 = Master. Press OK to toggle.
         press_release(swd, a_inject, KEY_OK, settle_ms=200)
         master_after = swd.read_mem(a_master, 1)[0]
         if not expect("Master toggled", master_after,

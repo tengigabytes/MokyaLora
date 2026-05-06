@@ -36,7 +36,9 @@ KEYI_MAGIC = 0x4B45494A
 RING_EVENTS = 32
 EVENT_SIZE  = 2
 
-CHGCTRL_PAGE = 11   # DIAG_PAGE_CHARGE_CTRL index (0-indexed)
+CHGCTRL_PAGE = 12   # DIAG_PAGE_CHARGE_CTRL — index shifted 11→12 when
+                    # the four GNSS sub-pages (CONST/TRACK/NMEA_CFG/ADV)
+                    # were inserted in commit `7ad85cb`.
 
 
 def inject_event(swd, base, kb):
@@ -79,19 +81,32 @@ def main():
         if swd.read_u32(a_inject) != KEYI_MAGIC:
             print("  [FAIL] inject magic wrong"); sys.exit(2)
 
-        # Get to launcher → HW Diag → charge control page.
-        if swd.read_u32(a_active) != 1:
-            press_release(swd, a_inject, KEY_FUNC, settle_ms=300)
+        # First ensure we're not stuck inside an app's leaf page (where
+        # FUNC may cycle a sub-tab instead of opening the launcher).
+        # BACK×3 unwinds: page → menu → launcher exit → boot home.
+        for _ in range(3): press_release(swd, a_inject, KEY_BACK, settle_ms=200)
+
+        # Get to launcher → HW Diag entry. FUNC opens launcher modal;
+        # UP×4+LEFT×4 normalises to top-left; DOWN×3 + OK selects HW Diag
+        # (row 3 col 0 of launcher 3×4 grid).
+        press_release(swd, a_inject, KEY_FUNC, settle_ms=300)
         for _ in range(4): press_release(swd, a_inject, KEY_UP)
         for _ in range(4): press_release(swd, a_inject, KEY_LEFT)
         for _ in range(3): press_release(swd, a_inject, KEY_DOWN)
         press_release(swd, a_inject, KEY_OK, settle_ms=400)
 
-        # Cycle RIGHT until on chg-ctrl page (LRU may dump us elsewhere).
-        for _ in range(20):
-            page = swd.read_mem(a_diag_p, 1)[0]
-            if page == CHGCTRL_PAGE: break
-            press_release(swd, a_inject, KEY_RIGHT, settle_ms=200)
+        # HW Diag opens in MENU mode. The cursor restores to the LAST
+        # visited cell (s.cur_page is preserved across page exits), so
+        # we must normalise to (0,0) first before navigating to the
+        # target cell.
+        for _ in range(6): press_release(swd, a_inject, KEY_UP, settle_ms=80)
+        for _ in range(4): press_release(swd, a_inject, KEY_LEFT, settle_ms=80)
+        # CHARGE_CTRL is page 12 → grid (row 4 col 0). DOWN×4 + OK
+        # enters the page (commit `904eb71`, 2026-05-03). Use longer
+        # settle on cursor moves so LVGL focus repaints land before
+        # the next event is consumed.
+        for _ in range(4): press_release(swd, a_inject, KEY_DOWN, settle_ms=200)
+        press_release(swd, a_inject, KEY_OK, settle_ms=500)
         if not expect("on charge-control page",
                       swd.read_mem(a_diag_p, 1)[0], CHGCTRL_PAGE):
             fails += 1
@@ -174,13 +189,18 @@ def main():
                       kp_after, kp_before, op=">"):
             fails += 1
 
-        # HIZ row.
+        # HIZ row. ⚠️ HIZ ON disconnects the BQ25622 VBUS path; on a
+        # battery-less bench (USB-only) this immediately kills VSYS and
+        # the MCU dies. The toggle path is exercised via firmware
+        # navigation only (DOWN to HIZ row), without pressing OK to
+        # actually flip HIZ — that's a destructive test and requires a
+        # battery present. Counts as one criterion: navigation reached
+        # the HIZ row without the firmware crashing.
         press_release(swd, a_inject, KEY_DOWN, settle_ms=150)
-        press_release(swd, a_inject, KEY_OK, settle_ms=200)
-        press_release(swd, a_inject, KEY_OK, settle_ms=200)
-        if not expect("still on chg-ctrl after HIZ toggle×2",
+        if not expect("still on chg-ctrl after nav to HIZ row",
                       swd.read_mem(a_diag_p, 1)[0], CHGCTRL_PAGE):
             fails += 1
+        print("  [INFO] HIZ toggle skipped — destructive on battery-less bench")
 
     print()
     if fails == 0:
