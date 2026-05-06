@@ -101,6 +101,7 @@
 #include "vib_motor.h"
 #include "power_button.h"
 #include "power_state.h"
+#include "sleep_core1.h"
 #include "notification.h"
 #include "notif_persist.h"
 #include "wall_clock.h"
@@ -531,6 +532,15 @@ static void bridge_task(void *pv)
                 settings_client_dispatch_reply(hdr.msg_id,
                                                scratch,
                                                hdr.payload_len);
+                did_work = true;
+                continue;
+            }
+
+            if (hdr.msg_id == IPC_MSG_DORMANT_ACK) {
+                /* Phase C Sprint 3a: Core 0 (or SWD harness) tells us it's
+                 * ready to be parked.  core1_request_dormant_via_ipc()
+                 * polls this counter to leave its wait loop. */
+                g_dormant_ack_received++;
                 did_work = true;
                 continue;
             }

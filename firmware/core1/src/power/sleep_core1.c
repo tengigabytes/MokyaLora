@@ -8,6 +8,8 @@
 #include "hardware/watchdog.h"
 
 #include "ipc_protocol.h"
+#include "ipc_ringbuf.h"
+#include "ipc_shared_layout.h"
 #include "power_state.h"
 
 /* Cortex-M33 SysTick control register (matches the raw access pattern
@@ -18,6 +20,11 @@
 
 volatile uint32_t g_core1_dormant_enter_count __attribute__((used)) = 0u;
 volatile uint32_t g_core1_dormant_exit_count  __attribute__((used)) = 0u;
+
+volatile uint32_t g_dormant_request_sent __attribute__((used)) = 0u;
+volatile uint32_t g_dormant_ack_received __attribute__((used)) = 0u;
+volatile uint32_t g_dormant_wake_sent    __attribute__((used)) = 0u;
+volatile uint32_t g_dormant_ack_timeout  __attribute__((used)) = 0u;
 
 bool core1_dormant_until_pwr_btn(void)
 {
@@ -90,5 +97,68 @@ bool core1_dormant_until_pwr_btn(void)
     watchdog_enable(3000u, true);
 
     g_core1_dormant_exit_count++;
+    return true;
+}
+
+bool core1_request_dormant_via_ipc(void)
+{
+    /* Refuse early — same precondition as the WFI loop, but checking
+     * here gives a cleaner failure (no IPC traffic) when the harness
+     * forgets to enter IDLE first. */
+    if (g_power_state_current != IPC_POWER_IDLE) return false;
+
+    static uint8_t s_seq;
+
+    /* Snapshot the ack counter BEFORE pushing the request so we don't
+     * miss an ACK that arrives between push and the wait loop. */
+    uint32_t ack_baseline = g_dormant_ack_received;
+
+    bool pushed = ipc_ring_push(&g_ipc_shared.c1_to_c0_ctrl,
+                                g_ipc_shared.c1_to_c0_slots,
+                                IPC_RING_SLOT_COUNT,
+                                IPC_CMD_DORMANT_REQUEST,
+                                s_seq++,
+                                NULL,
+                                0u);
+    if (!pushed) return false;
+    g_dormant_request_sent++;
+
+    /* Poll-with-yield wait so the bridge_task gets a chance to run and
+     * dispatch the inbound IPC_MSG_DORMANT_ACK.  10 ms tick * 50 = the
+     * 500 ms cap defined in the header. */
+    const TickType_t step = pdMS_TO_TICKS(10);
+    TickType_t waited = 0u;
+    const TickType_t cap  = pdMS_TO_TICKS(DORMANT_ACK_TIMEOUT_MS);
+    while (g_dormant_ack_received == ack_baseline && waited < cap) {
+        vTaskDelay(step);
+        waited += step;
+    }
+    if (g_dormant_ack_received == ack_baseline) {
+        g_dormant_ack_timeout++;
+        return false;
+    }
+
+    /* ACK received — enter the WFI loop.  Returns when GPIO 33 fired. */
+    bool dormant_ok = core1_dormant_until_pwr_btn();
+    if (!dormant_ok) {
+        /* core1_dormant_until_pwr_btn refused (e.g. left IDLE between
+         * our pre-check and its own).  Don't push WAKE — Core 0 never
+         * actually parked, so a stray WAKE could re-arm Meshtastic in
+         * an unexpected order on Sprint 3b. */
+        return false;
+    }
+
+    /* Notify Core 0 we're back.  Best-effort: if the ring is full we
+     * still return true (Core 1 is awake and back in IDLE) — Sprint 3b
+     * will harden this when it cares about the wake handshake. */
+    if (ipc_ring_push(&g_ipc_shared.c1_to_c0_ctrl,
+                      g_ipc_shared.c1_to_c0_slots,
+                      IPC_RING_SLOT_COUNT,
+                      IPC_CMD_DORMANT_WAKE,
+                      s_seq++,
+                      NULL,
+                      0u)) {
+        g_dormant_wake_sent++;
+    }
     return true;
 }

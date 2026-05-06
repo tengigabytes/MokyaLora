@@ -45,6 +45,13 @@ extern volatile uint8_t g_power_state_current;
  *       scheduler + masks SysTick + WFI until GPIO 33 falling edge.
  *       Refuses if not currently in IDLE.  See
  *       docs/design-notes/dormant-entry-design.md.
+ *   7 = Sprint 3a IPC dormant test.  Calls
+ *       core1_request_dormant_via_ipc(): pushes DORMANT_REQUEST,
+ *       waits up to DORMANT_ACK_TIMEOUT_MS for the ACK (set by the
+ *       bridge_task dispatch arm or, until Sprint 3b lands, by
+ *       SWD-writing g_dormant_ack_received), then enters the WFI
+ *       loop and pushes DORMANT_WAKE on resume.  Refuses if not
+ *       currently in IDLE.
  * Bench / debug only. */
 extern volatile uint8_t g_power_state_swd_request;
 

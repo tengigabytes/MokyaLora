@@ -200,6 +200,15 @@ void power_state_swd_poll(void)
              * issue swd_request=2 to fully wake to ACTIVE. */
         (void)core1_dormant_until_pwr_btn();
         break;
+    case 7: /* Sprint 3a dormant test — same WFI loop as case 6 but
+             * gated on the IPC handshake (DORMANT_REQUEST → ACK →
+             * dormant → WAKE).  Until Sprint 3b lands the Core 0
+             * handler, the harness must SWD-write
+             * g_dormant_ack_received++ to unblock the wait loop, or
+             * the call returns false after DORMANT_ACK_TIMEOUT_MS
+             * with g_dormant_ack_timeout++. */
+        (void)core1_request_dormant_via_ipc();
+        break;
     default:
         break;
     }

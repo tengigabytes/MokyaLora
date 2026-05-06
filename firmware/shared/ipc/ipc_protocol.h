@@ -40,6 +40,8 @@ typedef enum {
     IPC_MSG_CONFIG_VALUE   = 0x07,  ///< Config value response or unsolicited push on change
     IPC_MSG_CONFIG_RESULT  = 0x08,  ///< Set/commit result (OK / error code)
     IPC_MSG_REBOOT_NOTIFY  = 0x09,  ///< Core 0 about to reboot — Core 1 should disconnect USB
+    IPC_MSG_DORMANT_ACK    = 0x0A,  ///< Core 0 ready to be parked — reply to IPC_CMD_DORMANT_REQUEST.
+                                    ///<   Header-only (payload_len = 0). Phase C Sprint 3a.
 
     /* Core 1 → Core 0 (commands) */
     IPC_CMD_SET_CHANNEL    = 0x82,  ///< Set active channel
@@ -65,6 +67,15 @@ typedef enum {
                                     ///<   this path when any SET-edited key is reboot-required
                                     ///<   (device.role, rebroadcast_mode, position.gps_mode,
                                     ///<   power.is_power_saving, etc).
+    IPC_CMD_DORMANT_REQUEST = 0x8D, ///< Core 1 → Core 0: request to enter SLEEP. Core 0 should
+                                    ///<   wait for in-flight LoRa TX, put SX1262 to cold sleep,
+                                    ///<   pause its Meshtastic main loop, then reply with
+                                    ///<   IPC_MSG_DORMANT_ACK. Header-only (payload_len = 0).
+                                    ///<   Phase C Sprint 3.
+    IPC_CMD_DORMANT_WAKE    = 0x8E, ///< Core 1 → Core 0: wake-up doorbell on resume. Sent after
+                                    ///<   Core 1 returns from its WFI loop (GPIO 33 woke it).
+                                    ///<   Core 0 should resume Meshtastic loop and cold-restart
+                                    ///<   SX1262. Header-only. Phase C Sprint 3.
 
     /* Bidirectional (debug) */
     IPC_MSG_LOG_LINE       = 0xF0,  ///< Debug log line (either core → other core)
