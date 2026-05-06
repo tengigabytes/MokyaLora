@@ -67,17 +67,15 @@ For full narrative history see `docs/archive/phase2-log.md`.
 
 | Script | Phase | Last result |
 |--------|-------|------------|
-| `test_l1_notif.py` | Phase 8 | **5 fail** — script uses old LEFT/RIGHT page-cycle; HW Diag refactored to 3×5 grid menu in commit `904eb71` (2026-05-03). Firmware is fine; test needs UP/DOWN + OK rewrite. |
-| `test_l1_draft_lfs.py` | Phase 6 | 9/9 PASS — 2026-05-07 dir-A baseline |
-| `test_l1_lru_lfs.py` | Phase 7 | 8/8 PASS (boot last_err=-5 carry, see H-12) — 2026-05-07 |
-| `test_l1_hwdiag_chgctrl.py` | Phase 4.3 | **6 fail** — same root cause as `test_l1_notif`; also CHARGE_CTRL page index moved 11→12 after GNSS sub-pages were added |
-| `test_l1_rtc.py` | Phase 9 | 10/10 PASS — 2026-05-07 dir-A baseline |
-| `test_l1_dm_timestamp.py` | Phase 9b | 5/5 PASS — 2026-05-07 dir-A baseline |
-| `test_l1_notif_stress.py` | Phase 8 | 7/7 PASS — pure SWD path, no UI nav, immune to grid refactor |
-| `run_l1_suite.sh` (master) | — | **5/7 tests, 45/56 criteria PASS** (dir-A baseline 2026-05-07). 2 stale tests need grid-navigation update — see TODO. |
+| `test_l1_notif.py` | Phase 8 | 8/8 PASS — 2026-05-07 (post P0-4 fix + grid-nav rewrite) |
+| `test_l1_draft_lfs.py` | Phase 6 | 9/9 PASS |
+| `test_l1_lru_lfs.py` | Phase 7 | 8/8 PASS (boot last_err=-5 carry, see H-12) |
+| `test_l1_hwdiag_chgctrl.py` | Phase 4.3 | 9/9 PASS (HIZ destructive toggle skipped on battery-less bench) |
+| `test_l1_rtc.py` | Phase 9 | 10/10 PASS |
+| `test_l1_dm_timestamp.py` | Phase 9b | 5/5 PASS |
+| `test_l1_notif_stress.py` | Phase 8 | 7/7 PASS (event_modes reset to firmware default at T2 entry) |
+| `run_l1_suite.sh` (master) | — | **7/7 tests, 56/56 criteria PASS** — 2026-05-07 post P0-4 fix |
 | `test_ipc_config.sh` | B3 | PASS (all 4 phases) |
-
-> **Session 2 (`aff0aa2`) "7/7 + 56/56 PASS" claim is stale** — that run was on 2026-05-02, commit `904eb71` landed 2026-05-03 and silently broke the navigation idiom in two tests.  Firmware behavior is correct; test scripts are out of date.
 
 ---
 

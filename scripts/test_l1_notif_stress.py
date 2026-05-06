@@ -138,10 +138,20 @@ def main():
         # ── T2: SOS / LOW_BATT bypass DnD + QH ───────────────────────
         # Enable both DnD and Quiet Hours, then inject SOS — should
         # land at VIBRATE (default), not downgraded.
-        # Reset event_modes to defaults: SOS=VIBRATE(2), LOW_BATT=SILENT(1).
-        # bits[15:14]=SOS, bits[11:10]=LOW_BATT, bits[1:0]=DM.
-        # Defaults from notification.c → event_modes = 0x8125 (we'll trust
-        # current value rather than reset).
+        # Reset event_modes to firmware defaults so the test is
+        # repeatable across runs (the persisted /.notif.bin from prior
+        # tests will otherwise carry whatever cycle state was last set).
+        #   DM=VIBRATE(2), BROADCAST=SILENT(1), ACK=NONE(0),
+        #   NEW_NODE=NONE(0), CHARGE=NONE(0), LOW_BATT=SILENT(1),
+        #   KEYPRESS=NONE(0), SOS=VIBRATE(2)
+        # bits per event (2 bits, idx*2): DM(0)=10, BR(2)=01, ACK(4)=00,
+        #   NN(6)=00, CHG(8)=00, LB(10)=01, KP(12)=00, SOS(14)=10
+        # → 0b 1000 0100 0000 0110 = 0x8406.
+        DEFAULT_EVENT_MODES = 0x8406
+        swd.write_u8_many([
+            (a_settings + 12, DEFAULT_EVENT_MODES & 0xFF),
+            (a_settings + 13, (DEFAULT_EVENT_MODES >> 8) & 0xFF),
+        ])
 
         swd.write_u8_many([(a_settings + OFF_DND, 1)])      # DnD on
         # Force quiet_hours active by setting wide window 00:00 → 23:59

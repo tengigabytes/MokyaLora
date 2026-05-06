@@ -84,35 +84,55 @@ static void lvgl_flush_cb(lv_display_t *disp,
     lv_display_flush_ready(disp);
 }
 
+/* P0-4 boot-regression breadcrumb. Each milestone in lvgl_task increments
+ * this counter so SWD can see exactly where the task is parked when no UI
+ * comes up. Stages:
+ *   1 = task entry
+ *   2 = display_init() returned true
+ *   3 = lm27965_init() returned
+ *   4 = lv_init() returned
+ *   5 = lv_display_create() returned non-NULL
+ *   6 = display buffers + flush_cb wired
+ *   7 = view_router_init() about to be called
+ *   8 = view_router_init() returned (success path)
+ *   9 = lv_mem_monitor entered (main loop running) */
+volatile uint32_t g_lvgl_init_stage __attribute__((used)) = 0;
+
 /* ── LVGL service task ──────────────────────────────────────────────────── */
 static void lvgl_task(void *arg)
 {
     (void)arg;
+    g_lvgl_init_stage = 1;
 
     if (!display_init()) {
         vTaskDelete(NULL);
         return;
     }
+    g_lvgl_init_stage = 2;
 
     /* Panel is up; bring backlight on. Duty code 0x16 ≈ 40 % — the boot
      * default inherited from Rev A bringup. UI can change later via
      * lm27965_set_tft_backlight(). */
     (void)lm27965_init(0x16);
+    g_lvgl_init_stage = 3;
 
     lv_init();
     lv_tick_set_cb(lvgl_tick_get_ms);
+    g_lvgl_init_stage = 4;
 
     lv_display_t *disp = lv_display_create(DISPLAY_W, DISPLAY_H);
     if (disp == NULL) {
         vTaskDelete(NULL);
         return;
     }
+    g_lvgl_init_stage = 5;
     lv_display_set_color_format(disp, LV_COLOR_FORMAT_RGB565);
     lv_display_set_buffers(disp,
                            s_framebuffer, NULL,
                            FB_BYTES,
                            LV_DISPLAY_RENDER_MODE_DIRECT);
     lv_display_set_flush_cb(disp, lvgl_flush_cb);
+    g_lvgl_init_stage = 6;
 
     /* View router owns all UI panels; FUNC-press cycles between them
      * (keypad_view ↔ rf_debug_view today). Adding a new diagnostic /
@@ -121,7 +141,9 @@ static void lvgl_task(void *arg)
      * Modal: caller pinned + ime active + 2 cached = exactly fits.
      * See docs/design-notes/core1-memory-budget.md §1 + plan
      * ui-peaceful-lighthouse.md for sizing. */
+    g_lvgl_init_stage = 7;
     view_router_init(lv_screen_active(), 3);
+    g_lvgl_init_stage = 8;
 
     /* lv_mem_monitor diagnostic, emitted via RTT TRACE every 5 s. We
      * deliberately do NOT keep the snapshot in .bss — there is < 12 B
@@ -130,6 +152,7 @@ static void lvgl_task(void *arg)
      * paying any RAM cost. Filter with `grep lvgl_mem` on the capture. */
     uint32_t mon_last_ms = 0;
     bool panel_asleep = false;
+    g_lvgl_init_stage = 9;
 
     for (;;) {
         /* Track the global power-state byte so this task is the one

@@ -249,5 +249,51 @@ Recommended next-session investigation:
 
 Tracked as **P0-4** in `known-issues.md` and **TODO_NEXT** HIGH.
 
-_Report finalised 2026-05-07.  Validation pass committed at `45bcece`;
-M-7b + P0-4 trace at `5aa95b4`._
+## Addendum 2 — P0-4 fixed, L1 suite 7/7 + 56/56 PASS
+
+**Root cause** of the P0-4 lvgl_task boot regression:
+
+`bq25622::poll_once()` held the `MOKYA_I2C_POWER` bus mutex (acquired
+with `portMAX_DELAY`) while calling `notification_event()` for the
+edge-triggered VBUS / LOW_BATT events. The notif resolver dispatches to
+`lm27965_set_led_red()` / `lm27965_set_keypad_backlight()` whenever the
+event mode resolves to SILENT or VIBRATE — and those LM27965 helpers
+re-acquire the SAME non-recursive mutex. Same-task re-acquire on a
+non-recursive FreeRTOS mutex with `portMAX_DELAY` deadlocks forever.
+
+Why it surfaced today: persisted `/.notif.bin` after extensive M-7b
+testing carried a non-OFF mode for `NOTIF_EVENT_CHARGE`. On boot the
+charger task's first poll detected a VBUS edge and entered the deadlock
+path; lvgl_task came up next, blocked on the same mutex inside
+`lm27965_init()` (stage 2 → never reached stage 3). UI never came up.
+
+Diagnostic path that pinned it down:
+1. Added `volatile uint32_t g_lvgl_init_stage` breadcrumb counter in
+   `lvgl_task`
+2. SWD read `g_lvgl_init_stage = 2` → blocked in `lm27965_init()`
+3. `lm27965_init` first call is `i2c_bus_acquire(MOKYA_I2C_POWER, portMAX_DELAY)`
+4. Read FreeRTOS mutex `xMutexHolder` → TCB at `0x20072EA8`, name `"chg"`
+5. Inspected `bq25622.c poll_once()` → confirmed mutex held during
+   notif call
+
+**Fix** (commit pending): snapshot `vbus_present` and `vbat_mv` into
+locals, release the bus mutex BEFORE the notification edge-trigger
+block. ~5 lines of code.
+
+**Verification:** L1 master suite re-run post-fix shows
+**7/7 tests, 56/56 criteria PASS** — full baseline restored. Includes
+the previously-stale `test_l1_notif` (8/8) and `test_l1_hwdiag_chgctrl`
+(9/9), the new grid-nav navigation working through the suite, and
+`test_l1_notif_stress` with the event_modes default reset.
+
+**Net session yield (Phase A + B + C + M-7b + P0-4 fix):**
+- 12 docs updated
+- 3 new test scripts (peer-loop DM, RTT UX nav)
+- 2 firmware bug-fixes shipped (bq25622 mutex-vs-notif deadlock)
+- 1 boot-stage breadcrumb instrumentation
+- L1 baseline restored 5/7 → 7/7
+- 360-message PKI DM soak with 0 drops, heap drift 0 B
+- 6/6 RTT UX nav coverage
+
+_Report finalised 2026-05-07.  Validation pass at `45bcece`;
+M-7b + P0-4 trace at `5aa95b4`; P0-4 fix + L1 7/7 pending commit._
