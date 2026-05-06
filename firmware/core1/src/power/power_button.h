@@ -60,6 +60,15 @@ void power_button_init(void);
  * any task context. */
 void power_button_set_callback(power_button_callback_t cb, void *ctx);
 
+/* Single-instant pin-level read.  True when SW38 is currently pressed
+ * (GPIO 33 reads low against the internal pull-up).  Use sparingly —
+ * intended for state machines that need to disambiguate "button still
+ * held" from "edge just fired" (e.g. sleep_core1 wake-on-release
+ * detection).  Most consumers should subscribe to the event callback
+ * instead.  Safe from any context including pre-scheduler / WFI loops
+ * — direct register read with no locking. */
+bool power_button_is_pressed_now(void);
+
 #ifdef __cplusplus
 } /* extern "C" */
 #endif

@@ -10,6 +10,7 @@
 #include "ipc_protocol.h"
 #include "ipc_ringbuf.h"
 #include "ipc_shared_layout.h"
+#include "power_button.h"
 #include "power_state.h"
 
 /* Cortex-M33 SysTick control register (matches the raw access pattern
@@ -55,32 +56,42 @@ bool core1_dormant_until_pwr_btn(void)
 
     /* WFI loop — Core 0's doorbell IRQ fires every few ms with IPC
      * traffic and would wake us out of a single WFI almost immediately,
-     * defeating the bench measurement.  Loop until the power FSM
-     * transitions to ACTIVE (which only on_power_button → enter_active
-     * does, in response to GPIO 33 falling edge → debounced click).
-     *
-     * Each iteration: WFI → IRQ wakes us → check state → if still
-     * IDLE, re-WFI.  ARM stays in WFI > 99 % of the time between IRQ
-     * service routines.
+     * defeating the bench measurement.  Loop until the power button
+     * generates a wake-worthy edge (i.e. g_pwrbtn_irq_count advances).
+     * ARM stays in WFI > 99 % of the time between IRQ service routines.
      *
      * IMPORTANT: the on_power_button callback runs from the timer
      * service task, NOT from the GPIO ISR.  That task can only run
      * after we xTaskResumeAll() below, so within this loop we cannot
-     * see g_power_state_current change to ACTIVE.  We need a path
-     * that lets the wake propagate.  The simplest is to break out of
-     * the WFI loop on a transition counter — pwrbtn click_count from
-     * the debounce timer's xTimerStartFromISR — but that timer also
-     * needs the scheduler.
+     * see g_power_state_current change to ACTIVE.  We rely on the raw
+     * IRQ counter increment instead — the post-resume debounce path
+     * handles the press semantics.
      *
-     * Compromise for Sprint 1: read g_pwrbtn_irq_count BEFORE the
-     * loop, exit the loop when it has incremented (i.e., a falling
-     * edge actually happened, regardless of debounce).  This lets the
-     * test harness validate "WFI woke on button press" without
-     * needing the scheduler to run mid-loop. */
+     * Wake-on-release guard (Sprint 3b): if this function was entered
+     * while the button is still held (typical case for a long-press-
+     * to-sleep trigger, where on_power_button(LONG_PRESS_START) sets
+     * swd_request=8 200 ms before the user releases), the user's
+     * release will fire a rising edge IRQ and increment irq_count
+     * within milliseconds of WFI start — wake-instant SLEEP, useless
+     * for both UX and bench measurement.  Track the entry pin level;
+     * if held, swallow edges until the pin reads released (button up),
+     * THEN reset the baseline and accept the next press as the wake.
+     *
+     * gpio_get is safe to call from a scheduler-suspended context —
+     * it's a single MMIO read with no locking, and IRQs (including
+     * the GPIO 33 IRQ that increments irq_count) keep firing
+     * normally. */
     extern volatile uint32_t g_pwrbtn_irq_count;
+    bool was_held_at_entry = power_button_is_pressed_now();
     uint32_t irq_baseline = g_pwrbtn_irq_count;
     do {
         __asm volatile ("wfi" ::: "memory");
+        if (was_held_at_entry && !power_button_is_pressed_now()) {
+            /* Release detected.  Re-baseline so a subsequent press is
+             * what wakes us; ignore this rising-edge IRQ. */
+            was_held_at_entry = false;
+            irq_baseline = g_pwrbtn_irq_count;
+        }
     } while (g_pwrbtn_irq_count == irq_baseline);
 
     /* Wake path.  Restore SysTick CTRL exactly as we found it. */

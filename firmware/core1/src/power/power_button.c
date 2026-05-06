@@ -156,3 +156,8 @@ void power_button_set_callback(power_button_callback_t cb, void *ctx)
     s_user_ctx = ctx;
     __atomic_store_n(&s_user_cb, cb, __ATOMIC_RELEASE);
 }
+
+bool power_button_is_pressed_now(void)
+{
+    return pwrbtn_pressed_now();
+}
