@@ -19,7 +19,18 @@ Active bugs and limitations that are not yet fixed.
 |----|---------|-------------------|-----------|------------|
 | H-10 | Power button driver landed but no consumers wired | SOS Z-1/Z-2/Z-3 still blocked on UI side | Driver runs as SWD-observable counter; callback set to NULL by default | Wire SOS view + IPC_CMD_POWER_STATE to `power_button_set_callback()` |
 | H-5 | BQ27441 cold-boot I2C NACK (~20% of boots) | fuel_gauge_task | 500 ms retry loop | Investigate GPOUT pull-up; deferred to Rev B |
-| P1.6.1 | MIE LRU: long-passage warm lift flat (kCap=128 insufficient) | ime_logic, LruCache | N/A | Increase kCap or implement bi-gram ranking |
+
+---
+
+## Accepted limits — closed without further work
+
+These items were on the active backlog at one point but have been
+explicitly accepted as design limits.  Re-open only when concrete
+evidence demands it.
+
+| ID | Summary | Closed | Reason |
+|----|---------|--------|--------|
+| P1.6.1 | MIE LRU long-passage warm lift flat | 2026-05-07 | `docs/design-notes/archived/mie-p1.6-lru-plan.md` "What we learned about long passages" already documents the structural reason: high-freq chars (的, 是, 一) are at rank 0 from the base dict so LRU can't lift them; non-rank-0 chars in long passages are mostly one-shots (`use_count == 1`) so LFU weighting and larger caches don't help them either (LFU experiment commit `01af1b9` was a null result).  The `kCap = 128` Phase 1.6.1 numbers (user1.txt: +9.7 pp warm-lift on 228 CJK, 5.54 keystrokes/char) are meaningful for the real use case.  Re-open if (a) a concrete typing scenario shows worse-than-baseline UX, OR (b) a new ranking architecture (cross-session histogram or bi-gram context) is approved as separate scope. |
 
 ---
 

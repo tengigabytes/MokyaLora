@@ -1,6 +1,6 @@
 # MIE Status
 
-Last updated: 2026-05-01.
+Last updated: 2026-05-07.
 MokyaInput Engine — Traditional Chinese phonetic IME for RP2350B.
 
 ---
@@ -50,10 +50,16 @@ Core 1 integration: `firmware/core1/src/ime/ime_task.cpp`
 | short/repetitive | ~50 | baseline | +18–23 pp | high | — | — |
 | long novel excerpt | ~400 | flat | flat | ~0 pp | — | — |
 
-Long-passage flat (< +1 pp warm lift) is tracked as **P1.6.1** — root cause
-is 128-entry cap insufficient for large vocabulary passages. Resolution
-options: increase kCap (heap cost), or smarten ranking with bi-gram context.
-See `docs/design-notes/archived/mie-smarten-ranking.md` for ranking design notes.
+Long-passage flat (< +1 pp warm lift) was tracked as **P1.6.1**.
+**Closed as accepted limit on 2026-05-07** — see `known-issues.md` "Accepted
+limits" table.  Root cause is structural (high-freq chars at rank 0 from
+base dict cannot be lifted; non-rank-0 chars in long passages are mostly
+one-shot and would not benefit from a larger cache or LFU weighting either
+— LFU experiment commit `01af1b9` was a documented null result).  The
+Phase 1.6.1 numbers above are meaningful for the real use case.  Re-open
+only if a new typing scenario shows worse-than-baseline UX, or a new
+ranking architecture (cross-session histogram or bi-gram context) is
+approved as separate scope.
 
 ---
 
@@ -72,7 +78,7 @@ See `docs/design-notes/archived/mie-smarten-ranking.md` for ranking design notes
 
 | ID | Description | Priority |
 |----|-------------|---------|
-| P1.6.1 | Long-passage warm lift flat — kCap=128 insufficient | MEDIUM |
-| — | Bi-gram / context ranking not implemented | LOW |
-| — | `mie-smarten-ranking.md` design doc → archived, awaiting implementation | LOW |
-| — | Full corpus regression (all user*.txt passages) not in CI | MEDIUM |
+| ~~P1.6.1~~ | ~~Long-passage warm lift flat — kCap=128 insufficient~~ | **CLOSED 2026-05-07** as accepted design limit |
+| — | Bi-gram / context ranking not implemented (= TODO_NEXT L-7) | LOW — no longer motivated by P1.6.1 |
+| — | `mie-smarten-ranking.md` design doc → archived, awaiting implementation if scope ever approved | LOW |
+| — | Full corpus regression (all user*.txt passages) not in CI | MEDIUM (= TODO_NEXT M-10) |

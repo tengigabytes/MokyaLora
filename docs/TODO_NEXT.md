@@ -46,7 +46,7 @@ For bug details see `docs/current-state/known-issues.md`.
 | L-4 | RF outdoor performance measurement | Confirm link budget | 0.5h (outdoor trip) |
 | L-5 | GNSS TTFF outdoor measurement | Baseline for future GNSS Phase | 0.5h |
 | L-6 | Audio code removal (NAU8315 deferred) | Dead code cleanup | 1h |
-| L-7 | Bi-gram / context ranking for MIE LRU | Long-passage lift | 5–8h |
+| ~~L-7~~ | ~~Bi-gram / context ranking for MIE LRU~~ | ~~Long-passage lift~~ — primary motivation (P1.6.1) closed 2026-05-07 as accepted limit; no current trigger to implement.  Keep design doc `archived/mie-smarten-ranking.md` for reference if scope re-opens. | — |
 | L-8 | GNSS real NMEA → IpcGpsBuf (M3.5 Phase 2) | Location reporting from Teseo | 3h |
 | L-9 | BATFET ship-mode out-of-box procedure | Manufacturing doc | 1h |
 | L-10 | Watchdog postmortem 256 B buffer formal test | Current size appears sufficient | 1h |
