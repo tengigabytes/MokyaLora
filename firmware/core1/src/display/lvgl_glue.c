@@ -80,6 +80,14 @@ volatile uint32_t g_lvgl_flush_us_accum       __attribute__((used)) = 0u;
 volatile uint32_t g_lvgl_flush_px_accum       __attribute__((used)) = 0u;
 volatile uint32_t g_lvgl_flush_count_accum    __attribute__((used)) = 0u;
 
+/* F-2 spike capture — count iters whose render time exceeded the
+ * "smooth" budget (30 ms ⇒ < 33 fps). Snapshot of the worst spike's
+ * dirty-rect characteristics is in the next four counters. */
+volatile uint32_t g_lvgl_spike_count          __attribute__((used)) = 0u;
+volatile uint32_t g_lvgl_spike_max_render_us  __attribute__((used)) = 0u;
+volatile uint32_t g_lvgl_spike_max_flushes    __attribute__((used)) = 0u;
+volatile uint32_t g_lvgl_spike_max_px         __attribute__((used)) = 0u;
+
 /* ── Tick source ─────────────────────────────────────────────────────────── */
 static uint32_t lvgl_tick_get_ms(void)
 {
@@ -227,6 +235,25 @@ static void lvgl_task(void *arg)
         g_lvgl_dirty_px_total += (g_lvgl_flush_px_accum - flush_px_before);
         if (render_us > g_lvgl_max_render_us) g_lvgl_max_render_us = render_us;
         if (total_us > g_lvgl_max_iter_total_us) g_lvgl_max_iter_total_us = total_us;
+
+        /* F-2: spike emit. > 30 ms render = perceptible jank; trace
+         * one line per spike so the chronological cause can be
+         * correlated with whatever event was published in the same
+         * window (DM rx, view transition, status_bar tick, etc). */
+        if (render_us > 30000u) {
+            uint32_t iter_flushes = g_lvgl_flush_count_accum - flush_count_before;
+            uint32_t iter_px      = g_lvgl_flush_px_accum    - flush_px_before;
+            g_lvgl_spike_count++;
+            if (render_us > g_lvgl_spike_max_render_us) {
+                g_lvgl_spike_max_render_us = render_us;
+                g_lvgl_spike_max_flushes   = iter_flushes;
+                g_lvgl_spike_max_px        = iter_px;
+            }
+            TRACE("lvgl", "spike",
+                  "render_us=%u,flush_us=%u,flushes=%u,px=%u",
+                  (unsigned)render_us, (unsigned)flush_us,
+                  (unsigned)iter_flushes, (unsigned)iter_px);
+        }
         if (g_lvgl_last_iter_start_us != 0u) {
             uint32_t period = iter_t0 - g_lvgl_last_iter_start_us;
             if (period > g_lvgl_max_period_us) g_lvgl_max_period_us = period;

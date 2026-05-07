@@ -135,22 +135,60 @@ Replace `vTaskDelay(pdMS_TO_TICKS(next))` with
 - Input-to-screen latency stays ≤ 16 ms (one refresh period)
 - Best of both worlds vs the 100 / 16 ms cap trade-off
 
-**Spike reduction (heavy load):**
+**Spike reduction (heavy load) — F-2 investigation 2026-05-07:**
 
-Profile the top three sources of >20 ms render iterations:
+Added spike counters (`g_lvgl_spike_count`, `g_lvgl_spike_max_render_us`,
+`g_lvgl_spike_max_flushes`, `g_lvgl_spike_max_px`) that snapshot any
+iteration whose render time exceeds 30 ms.
 
-```
-g_lvgl_max_render_us    // already exposed
-g_lvgl_max_flush_us     // already exposed
-```
+Workload isolation (`scripts/probe_spikes.py`):
 
-For a deeper look, add a counter `g_lvgl_iter_render_gt30ms` that
-increments when any single iter render exceeds 30 ms. Pair with the
-RTT trace for the chronologically-ordered first such event.
+| Scenario | iters | mean fps | spikes | spike % | worst spike | worst period |
+|----------|-------|----------|--------|---------|-------------|--------------|
+| boot home idle | 358 | 44.8 | 0 | 0 % | — | 38 ms (26 fps) |
+| **FUNC×30 @ 5/s (rapid view switch)** | 291 | 41.6 | **12** | **4.1 %** | **47.5 ms / 99 % screen / 3 flushes** | 67 ms (15 fps) |
+| Launcher scroll DOWN×60 @ 30/s | 135 | 45.0 | 0 | 0 % | — | 36 ms (28 fps) |
+| DM rx 10 msgs @ 0.5 s | 334 | 41.8 | 1 | 0.3 % | 39 ms / 89 % screen / 2 flushes | 75 ms (13 fps) |
 
-Most likely cause is full-screen invalidate on view transition or
-DM-ingest-triggered multi-widget invalidate. Fix is per-widget:
-make the dirty rect smaller.
+**Verdict:** the spike is exclusively driven by **view transitions
+that re-render ~99 % of the screen**. Steady-state interactive use
+(scroll, IME, idle) is spike-free.
+
+Per-spike anatomy (FUNC×30 worst case):
+- 47.5 ms CPU render time — pure LVGL software-draw walk of the
+  panel widget tree + status bar + hint bar
+- 3 separate flushes covering 75 998 px (status bar + body + hint bar)
+- ~9 ms DMA / byte-swap (inside the flushes)
+
+**Why it's not easy to fix.**
+
+Tried `set_parent`-bypass optimisation (skip moving the cached panel
+out of `s_screen` tree on demote, just rely on LV_OBJ_FLAG_HIDDEN):
+result was *worse*. IDLE fps dropped 44 → 26 because LVGL's refresh
+walk traversed the cached widget trees even when hidden, paying the
+walk cost on every frame. Reverted.
+
+The current `s_stash` re-parent approach is correct: it removes
+cached panels from the active screen tree so LVGL's refresh walk
+fast-paths over them. The cost paid at transition (~47 ms one-shot)
+is the price of clean caching.
+
+**Acceptable as-is.** View transitions are user-initiated and
+infrequent (clicking FUNC, OK, BACK). 47 ms render → one frame at
+15 fps for one frame is not perceptually objectionable. Steady-state
+fps remains at the 31–44 range.
+
+**If further reduction needed** (deeper work, not blocking):
+1. Reduce widget count in `boot_home_view` (10+ telemetry labels) +
+   `launcher_view` (12 cells × label) — would cut LVGL render walk
+   time linearly.
+2. Pre-rendered framebuffer cache — keep a 153 KB FB-snapshot per
+   cached view; transition becomes a DMA copy (~540 µs) instead of
+   a 47 ms re-render walk. Memory: 4 cached views × 150 KB = 600 KB,
+   far over the SRAM budget — would need PSRAM, with the cache-
+   coherence caveats from `project_psram_swd_cache_coherence`.
+3. LVGL's internal partial-render mode with retained dirty list —
+   not an LVGL feature today; would require upstream work.
 
 **DMA double-buffering** can be revisited if a measurable workload
 shows flush time as the actual bottleneck — currently flush is
