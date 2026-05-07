@@ -63,6 +63,13 @@ Test results: `docs/test-reports/2026-05-validation-report.md`.
 | **F-4** | Settings tree per-row invalidate (same fix) | 22 → ~35 fps | `settings_app_view.c` | Same root cause as F-3. 16 spikes in 2 s. | 1–2h |
 | **F-5** | Tools / Channels / Messages per-row invalidate (same fix) | 28–32 → ~38 fps | `tools_view.c`, `channels_view.c`, `messages_view.c` | Same root cause as F-3. 6–9 spikes per 2 s each. | 2h batch |
 | F-6 | Status bar minute-change short-circuit | -2 ms idle | `status_bar.c` | refresh_time() invalidates the time label every tick; only invalidate when HH:MM actually changes. | 0.5h |
+| ~~F-3~~ | ~~Nodes list per-row invalidate~~ | ✅ 11.5 → 16 fps active. Scroll-bound past that (every keypress repaints the list as visible nodes change — fundamental scroll cost). | — | — |
+| ~~F-4~~ | ~~Settings tree per-row invalidate~~ | ✅ 22 → 30 fps active, spikes 16 → 5 | — | — |
+| ~~F-5~~ | ~~Tools / Channels / Messages per-row invalidate~~ | ✅ 28 → 37, 32 → 37, 32 → 37; spikes all → 0 | — | — |
+| ~~F-6~~ | ~~status_bar HH:MM short-circuit~~ | ✅ idle render -0.2~0.5 ms | — | — |
+| ~~F-7~~ | ~~status_bar / hint_bar same-text guard~~ | ✅ wraps lv_label_set_text in strcmp guard | — | — |
+| ~~F-11~~ | ~~DMA double-buffer in flush_cb~~ | ⚠️ 2026-05-07 attempted, infeasible at present. Two ping-pong scratch banks (2×480 B = 960 B) overflow RAM by 608 B even when placed in `.framebuffer` NOLOAD section — NOLOAD still occupies VMA in RAM and pushes .heap past the 2 KB MSP guard. To revisit: free up 960 B in another module first (audio dead code from L-6 candidate; that's ~2 KB gone). Estimated 5 ms full-screen flush gain when feasible. | blocked on RAM budget |
+| F-9 | LVGL selector style → direct `lv_obj_set_style_*` | speculative — needs LVGL profiling first | several views | LVGL style cascade walks selector tree per widget per render. Direct sets bypass cascade. Unknown how much that contributes. | 2–3h after profiling |
 
 ---
 
