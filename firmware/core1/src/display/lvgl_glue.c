@@ -88,6 +88,25 @@ volatile uint32_t g_lvgl_spike_max_render_us  __attribute__((used)) = 0u;
 volatile uint32_t g_lvgl_spike_max_flushes    __attribute__((used)) = 0u;
 volatile uint32_t g_lvgl_spike_max_px         __attribute__((used)) = 0u;
 
+/* Widget-count probe for the LVGL benchmark. SWD writes nonzero into
+ * g_lvgl_widget_count_request; lvgl_task drains the request inside its
+ * iter loop, walks lv_screen_active() recursively, stores the count in
+ * g_lvgl_widget_count_result + bumps _done. */
+volatile uint32_t g_lvgl_widget_count_request __attribute__((used)) = 0u;
+volatile uint32_t g_lvgl_widget_count_done    __attribute__((used)) = 0u;
+volatile uint32_t g_lvgl_widget_count_result  __attribute__((used)) = 0u;
+
+static uint32_t walk_count(lv_obj_t *obj)
+{
+    if (obj == NULL) return 0;
+    uint32_t n = 1;
+    uint32_t kids = lv_obj_get_child_count(obj);
+    for (uint32_t i = 0; i < kids; i++) {
+        n += walk_count(lv_obj_get_child(obj, i));
+    }
+    return n;
+}
+
 /* ── Tick source ─────────────────────────────────────────────────────────── */
 static uint32_t lvgl_tick_get_ms(void)
 {
@@ -220,6 +239,13 @@ static void lvgl_task(void *arg)
         view_router_tick();
         uint32_t tick_us_t = time_us_32();
         TRACE_BARE("lvgl", "tick_done");
+
+        /* Drain widget-count probe (benchmark harness). Cheap when
+         * idle (request==done short-circuits). */
+        if (g_lvgl_widget_count_request != g_lvgl_widget_count_done) {
+            g_lvgl_widget_count_result = walk_count(lv_screen_active());
+            g_lvgl_widget_count_done = g_lvgl_widget_count_request;
+        }
 
         /* Compute per-iteration stats. */
         uint32_t flush_us = g_lvgl_flush_us_accum - flush_us_before;

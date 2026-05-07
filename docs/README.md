@@ -14,6 +14,7 @@ Navigation guide for the `docs/` tree.
 | Active bugs and unverified items | `current-state/known-issues.md` |
 | Upcoming work, prioritised | `TODO_NEXT.md` |
 | Latest validation test results | `test-reports/2026-05-validation-report.md` |
+| LVGL per-view performance benchmark | `test-reports/2026-05-lvgl-benchmark.md` |
 | System specs, operating modes, mandatory HW rules | `requirements/system-requirements.md` |
 | Full BOM, power tree, GPIO map | `requirements/hardware-requirements.md` |
 | Driver needs, UI/UX, IME requirements (WHAT) | `requirements/software-requirements.md` |
