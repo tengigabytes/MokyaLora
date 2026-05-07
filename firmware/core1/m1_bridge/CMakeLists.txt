@@ -332,15 +332,16 @@ add_executable(core1_bridge
 set_source_files_properties(${SEGGER_DIR}/RTT/SEGGER_RTT.c
     PROPERTIES COMPILE_OPTIONS "-Wno-cast-qual;-Wno-cast-align")
 
-# RTT up-buffer enlarged from default 1 KB → 4 KB so trace bursts during
-# host CLI `--info` / cascade Config replay (~10 KB of phapi rx_frame +
-# cfg_*/mc_* events) survive long enough for JLinkRTTLogger to drain
-# them. configTOTAL_HEAP_SIZE shrunk 56 → 53 KB in the same commit to
-# offset the +3 KB BSS — see docs/design-notes/core1-memory-budget.md
-# §4 (Notable static buffers) and the linker assertion at the bottom of
-# memmap_core1_bridge.ld.
+# RTT up-buffer: 2 KB (2× the SDK default of 1 KB). Was 4 KB to absorb
+# `--info` / cascade Config replay bursts (~10 KB), but observation
+# shows JLinkRTTLogger drains at ~6 KB/s sustained which keeps a 2 KB
+# buffer from saturating in normal use; rare full bursts will drop the
+# tail of one event but not lose the chronological ordering of the
+# rest. Going back to 2 KB frees 2 KB of .bss for the F-11 flush_cb
+# DMA double-buffer (display.c s_flush_scratch[2]).  See
+# docs/design-notes/core1-memory-budget.md §4 + memmap MSP guard.
 target_compile_definitions(core1_bridge PRIVATE
-    BUFFER_SIZE_UP=4096
+    BUFFER_SIZE_UP=2048
     LFS_THREADSAFE=1
     LFS_NO_DEBUG=1
     LFS_NO_WARN=1

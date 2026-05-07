@@ -48,7 +48,7 @@ Test results: `docs/test-reports/2026-05-validation-report.md`.
 | L-3 | FPC connector revision | Rev B mechanical fix | Hardware |
 | L-4 | RF outdoor performance measurement | Confirm link budget | 0.5h (outdoor trip) |
 | L-5 | GNSS TTFF outdoor measurement | Baseline for future GNSS Phase | 0.5h |
-| L-6 | Audio code removal (NAU8315 deferred) | Dead code cleanup | 1h |
+| ~~L-6~~ | ~~Audio code removal~~ | ✅ 2026-05-07 — already excluded via `MESHTASTIC_EXCLUDE_AUDIO=1` in platformio.ini and no Core 1 audio driver exists. No actual code to remove. The audio GPIO defines in `mcu-gpio-allocation.md` are board-spec docs, not compiled code. RAM saved for F-11 came from BUFFER_SIZE_UP 4096 → 2048 instead. | — |
 | ~~L-7~~ | ~~Bi-gram / context ranking for MIE LRU~~ | ~~Long-passage lift~~ — primary motivation (P1.6.1) closed 2026-05-07 as accepted limit; no current trigger to implement.  Keep design doc `archived/mie-smarten-ranking.md` for reference if scope re-opens. | — |
 | L-8 | GNSS real NMEA → IpcGpsBuf (M3.5 Phase 2) | Location reporting from Teseo | 3h |
 | L-9 | BATFET ship-mode out-of-box procedure | Manufacturing doc | 1h |
@@ -68,7 +68,7 @@ Test results: `docs/test-reports/2026-05-validation-report.md`.
 | ~~F-5~~ | ~~Tools / Channels / Messages per-row invalidate~~ | ✅ 28 → 37, 32 → 37, 32 → 37; spikes all → 0 | — | — |
 | ~~F-6~~ | ~~status_bar HH:MM short-circuit~~ | ✅ idle render -0.2~0.5 ms | — | — |
 | ~~F-7~~ | ~~status_bar / hint_bar same-text guard~~ | ✅ wraps lv_label_set_text in strcmp guard | — | — |
-| ~~F-11~~ | ~~DMA double-buffer in flush_cb~~ | ⚠️ 2026-05-07 attempted, infeasible at present. Two ping-pong scratch banks (2×480 B = 960 B) overflow RAM by 608 B even when placed in `.framebuffer` NOLOAD section — NOLOAD still occupies VMA in RAM and pushes .heap past the 2 KB MSP guard. To revisit: free up 960 B in another module first (audio dead code from L-6 candidate; that's ~2 KB gone). Estimated 5 ms full-screen flush gain when feasible. | blocked on RAM budget |
+| ~~F-11~~ | ~~DMA double-buffer in flush_cb~~ | ✅ 2026-05-07 — landed after BUFFER_SIZE_UP 4096 → 2048 freed 2 KB. Bench: Nodes active flush 10.7 → **8.9 ms** (-1.8), Settings active flush 3.2 → 2.5 ms. Other views' flush is single-row (h==1 fast-path) so unchanged. View-transition spike helps most on multi-row dirty rects (full-screen ~5 ms saved on the 9 ms flush portion). | — |
 | F-9 | LVGL selector style → direct `lv_obj_set_style_*` | speculative — needs LVGL profiling first | several views | LVGL style cascade walks selector tree per widget per render. Direct sets bypass cascade. Unknown how much that contributes. | 2–3h after profiling |
 
 ---

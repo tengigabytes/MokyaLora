@@ -44,10 +44,15 @@ static int   s_dma_ch;
  * PIO autopull / DMA ring (size=1, i.e. 2 bytes) wraps correctly. */
 static uint8_t __attribute__((aligned(2))) s_solid_pix[2];
 
-/* Per-row scratch buffer for display_flush_rect_strided(): one row's worth of
- * endian-swapped pixels ready for the panel. Keeps the LVGL framebuffer in
- * its native little-endian layout. 480 B for 240 px max row width. */
-static uint8_t __attribute__((aligned(4))) s_flush_scratch[DISPLAY_W * 2u];
+/* Per-row scratch buffers for display_flush_rect_strided() — F-11
+ * ping-pong DMA double-buffer. The CPU byte-swaps row N+1 into the
+ * idle bank while DMA streams row N from the active bank, so per-row
+ * cost drops from (byte-swap + DMA wait) serialised to max(byte-swap,
+ * DMA wait). 2 × 480 B = 960 B total; the 480 B over the previous
+ * single-buffer is offset by the BUFFER_SIZE_UP 4 KB → 2 KB
+ * reduction in CMakeLists. */
+static uint8_t s_flush_scratch[2][DISPLAY_W * 2u]
+    __attribute__((aligned(4)));
 
 /* ── Low-level bus helpers ───────────────────────────────────────────────── */
 
@@ -175,6 +180,25 @@ void display_flush_rect(uint16_t x0, uint16_t y0,
     bus_flush();
 }
 
+/* F-11 helper: byte-swap one row from `src` into the scratch bank `dst`. */
+static inline void byteswap_row_to(uint8_t *dst, const uint16_t *src, uint16_t w)
+{
+    /* Fast byte-swap using ARM REV16: swaps both halfwords in a 32-bit
+     * word simultaneously. Process 2 pixels per iteration. */
+    const uint32_t *src32 = (const uint32_t *)src;
+    uint32_t *dst32 = (uint32_t *)dst;
+    uint16_t pairs = w >> 1;
+    for (uint16_t i = 0; i < pairs; i++) {
+        uint32_t v = src32[i];
+        __asm__ volatile ("rev16 %0, %1" : "=r"(v) : "r"(v));
+        dst32[i] = v;
+    }
+    if (w & 1u) {
+        uint16_t p = src[w - 1u];
+        ((uint16_t *)dst)[w - 1u] = (uint16_t)((p >> 8) | (p << 8));
+    }
+}
+
 void display_flush_rect_strided(uint16_t x0, uint16_t y0,
                                 uint16_t x1, uint16_t y1,
                                 const uint16_t *fb_base,
@@ -189,33 +213,57 @@ void display_flush_rect_strided(uint16_t x0, uint16_t y0,
 
     dma_channel_config cfg = make_pixel_cfg(/*read_inc=*/true, /*ring_2b=*/false);
 
-    for (uint16_t r = 0; r < h; r++) {
+    /* F-11 ping-pong DMA double-buffer.
+     *
+     * Single-buffer flow per row: CPU byte-swap + DMA setup + wait,
+     * all serialised. With h rows, total = h × (byte_swap + dma_wait).
+     *
+     * Double-buffer pipelines CPU prep of row N+1 with DMA stream of
+     * row N: total ≈ h × max(byte_swap, dma_wait). Saves ~half the
+     * wait time when byte-swap and DMA cost are comparable.
+     *
+     * For h == 1 fall back to single-buffer to avoid prime-step
+     * overhead. */
+    if (h == 1u) {
+        const uint16_t *src = fb_base +
+                              (uint32_t)y0 * (uint32_t)fb_stride_px +
+                              (uint32_t)x0;
+        byteswap_row_to(s_flush_scratch[0], src, w);
+        dma_channel_configure(s_dma_ch, &cfg,
+                              (volatile void *)&DISPLAY_PIO->txf[s_sm],
+                              s_flush_scratch[0], row_bytes, true);
+        dma_channel_wait_for_finish_blocking(s_dma_ch);
+        bus_flush();
+        return;
+    }
+
+    /* Prime row 0 in bank 0 and kick off DMA. */
+    {
+        const uint16_t *src0 = fb_base +
+                               (uint32_t)y0 * (uint32_t)fb_stride_px +
+                               (uint32_t)x0;
+        byteswap_row_to(s_flush_scratch[0], src0, w);
+        dma_channel_configure(s_dma_ch, &cfg,
+                              (volatile void *)&DISPLAY_PIO->txf[s_sm],
+                              s_flush_scratch[0], row_bytes, true);
+    }
+
+    /* Each subsequent iteration: prep into bank `bank` while DMA
+     * streams the other bank, then swap. */
+    uint8_t bank = 1u;
+    for (uint16_t r = 1; r < h; r++) {
         const uint16_t *src = fb_base +
                               (uint32_t)(y0 + r) * (uint32_t)fb_stride_px +
                               (uint32_t)x0;
-        /* Fast byte-swap using ARM REV16: swaps both halfwords in a 32-bit
-         * word simultaneously. Process 2 pixels per iteration. */
-        const uint32_t *src32 = (const uint32_t *)src;
-        uint32_t *dst32 = (uint32_t *)s_flush_scratch;
-        uint16_t pairs = w >> 1;
-        for (uint16_t i = 0; i < pairs; i++) {
-            uint32_t v = src32[i];
-            __asm__ volatile ("rev16 %0, %1" : "=r"(v) : "r"(v));
-            dst32[i] = v;
-        }
-        /* Handle odd trailing pixel if width is odd. */
-        if (w & 1u) {
-            uint16_t p = src[w - 1u];
-            ((uint16_t *)s_flush_scratch)[w - 1u] = (uint16_t)((p >> 8) | (p << 8));
-        }
-
+        byteswap_row_to(s_flush_scratch[bank], src, w);
+        dma_channel_wait_for_finish_blocking(s_dma_ch);
         dma_channel_configure(s_dma_ch, &cfg,
                               (volatile void *)&DISPLAY_PIO->txf[s_sm],
-                              s_flush_scratch,
-                              row_bytes,
-                              true);
-        dma_channel_wait_for_finish_blocking(s_dma_ch);
+                              s_flush_scratch[bank], row_bytes, true);
+        bank ^= 1u;
     }
+    /* Drain the final row's DMA. */
+    dma_channel_wait_for_finish_blocking(s_dma_ch);
     bus_flush();
 }
 
