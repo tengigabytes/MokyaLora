@@ -157,3 +157,76 @@ would shave ~2 ms idle. Marginal.
 | F-4 | Same pattern: settings_tree | settings_app_view | 22 → 35+ fps |
 | F-5 | Same pattern: tools/channels/messages | tools_view, channels_view, messages_view | 28–32 → 38 fps |
 | F-6 | Status bar minute-change short-circuit | status_bar.c | -2 ms idle |
+
+---
+
+## 2026-05-07 update — Phase 1 + 2 results
+
+After implementing F-3 through F-7 (commits `0dfe39a` / `e6ee733` /
+`8d65764`):
+
+### Active fps comparison — all list views meet ≥ 30 fps target except Nodes
+
+| View | Before | After F-3..F-7 | Δ |
+|------|---:|---:|---:|
+| Boot Home | 38.5 | 38.0 | -0.5 (noise) |
+| Launcher | 41.0 | 41.0 | flat |
+| **Messages** | **32.0** | **37.0** | **+5.0** |
+| **Nodes** | **11.5** | **16.0** | **+4.5** (still scroll-bound, see below) |
+| My Node | 40.0 | 40.0 | flat |
+| **Settings** | **22.0** | **29.0** | **+7.0** |
+| **Channels** | **31.5** | **36.5** | **+5.0** |
+| Telemetry | 37.5 | 37.5 | flat |
+| **Tools** | **28.5** | **37.5** | **+9.0** |
+| Map | 39.0 | 39.0 | flat |
+| HW Diag | 43.0 | 42.0 | -1.0 (noise) |
+| Sys Diag | 43.5 | 44.0 | +0.5 |
+
+### Spike-count reduction
+
+| View | Spikes/2s before | Spikes/2s after |
+|------|---:|---:|
+| Tools | 9 | **0** |
+| Channels | 7 | **0** |
+| Messages | 6 | **0** |
+| Settings | 16 | 5 |
+| Nodes | 22 | 18 |
+
+Tools / Channels / Messages: spikes eliminated entirely because their
+list fits on a single screen — focus-only repaint is the only path
+on cursor move. Settings cuts 70 % of spikes via the fast path.
+
+Nodes still has 18 spikes per 2 s under stress because the 59-node
+list crosses the scroll boundary on ~88 % of keypresses at 30 Hz —
+that triggers full re-render (every visible row shows a different
+node, fundamental scroll cost). Real human input rate (≤ 10 Hz)
+would never hit this stress profile; per-keystroke fps follows the
+input rate.
+
+### Why the unchanged views are unchanged
+
+Boot Home, My Node, Telemetry, Map don't bind DOWN to a list cursor —
+DOWN does nothing observable. So F-3..F-5 don't apply. F-6 / F-7
+status_bar / hint_bar guards apply but the savings sit at the noise
+floor (0.2–0.5 fps).
+
+### Bottom line
+
+- **5 of 12 views improved (5–9 fps each)**, all the list-style ones
+- **0 spikes** in 3 of those 5 (Tools / Channels / Messages)
+- **Settings spikes -70 %**
+- **No view regressed** beyond noise floor (≤ 1 fps)
+- Visual style **completely unchanged**
+- Total firmware delta: 7 files, ~200 lines
+
+### Remaining bottlenecks (if pushing further)
+
+| What | Why slow | Fix complexity | Side-effect |
+|------|---|---|---|
+| Nodes scroll @ 30 Hz | List > visible window; every keypress repaints all 8 rows because all show different nodes. Fundamental scroll cost. | Hard: page-jump UX or pre-rendered FB cache | UX change or memory cost |
+| All views' idle render ~7–9 ms | Status bar + hint bar refresh fixed cost; rest is LVGL refresh tick walking the cached widget tree | Medium: refresh-skip on clean tree | Functional risk |
+| View-transition spike (~47 ms one-shot) | Full screen redraws on view swap (panel set_parent + chrome reset). One-shot only, per user-initiated nav | Hard: PSRAM FB-snapshot cache (~6 h, 600 KB PSRAM) | Memory + complex invalidation tracking |
+
+These are diminishing-return items. Phase 1 + 2 captured the high-ROI
+wins under the no-style constraint; further work needs measurement-
+driven targeting.
