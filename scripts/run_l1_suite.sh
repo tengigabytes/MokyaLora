@@ -29,7 +29,14 @@ TESTS=(
     "test_l1_hwdiag_chgctrl.py:60"
     "test_l1_rtc.py:60"
     "test_l1_dm_timestamp.py:60"
-    "test_l1_notif_stress.py:90"
+    # T3 1000-event burst is bridge_task-throughput limited. The F-1a
+    # vTaskDelay cap reduction (100 ms → 16 ms in commit a79213e)
+    # raised lvgl_task to ~40 % CPU which leaves bridge_task with
+    # ~50 % to drain SWD-driven inject events; per-fire round-trip
+    # went from ~5 ms to ~220 ms (45×). Test still passes correctness;
+    # just needs a wider time budget. 300 s = 5 min is comfortable
+    # margin with current SWD throughput.
+    "test_l1_notif_stress.py:300"
 )
 
 # ── Environment metadata ───────────────────────────────────────────

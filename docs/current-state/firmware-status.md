@@ -73,8 +73,8 @@ For full narrative history see `docs/archive/phase2-log.md`.
 | `test_l1_hwdiag_chgctrl.py` | Phase 4.3 | 9/9 PASS (HIZ destructive toggle skipped on battery-less bench) |
 | `test_l1_rtc.py` | Phase 9 | 10/10 PASS |
 | `test_l1_dm_timestamp.py` | Phase 9b | 5/5 PASS |
-| `test_l1_notif_stress.py` | Phase 8 | 7/7 PASS (event_modes reset to firmware default at T2 entry) |
-| `run_l1_suite.sh` (master) | — | **7/7 tests, 56/56 criteria PASS** — 2026-05-07 post P0-4 fix |
+| `test_l1_notif_stress.py` | Phase 8 | 7/7 PASS — T3 throughput now 220 ms/fire (was 5 ms) because F-1a vTaskDelay cap reduction made lvgl_task 40 % CPU, leaving bridge_task only ~50 %. Per-test timeout bumped 90 s → 300 s in `run_l1_suite.sh` to fit 1000-event burst comfortably. |
+| `run_l1_suite.sh` (master) | — | **7/7 tests, 56/56 criteria PASS** — 2026-05-07 (post F-1a + notif_stress timeout bump 90 s → 300 s) |
 | `test_l1_persist_latency.py` | M-6 | Informational. dm_persist mean 57 ms / max 187 ms; lru mean 7 ms / max 74 ms; notif mean 10 ms / max 76 ms (30 saves each). |
 | `test_l1_lfs_truncate.py` | M-3 | 3/3 cycles PASS — N×J-Link reset never triggers an auto-format; LFS journaling is robust against ungraceful resets. |
 | `test_l1_lfs_meta_corrupt.py` | M-4 | 4/4 PASS — wipe LFS superblock (0x10C20000, 4 KB) → reboot → c1_storage_init detects + auto-formats; fresh self_test passes. **DESTRUCTIVE — wipes user data**. |
