@@ -34,6 +34,21 @@
 #include "phoneapi_cache.h"
 #include "wall_clock.h"
 
+#include <string.h>
+
+/* F-7: same-text guard wrapper. lv_label_set_text() unconditionally
+ * invalidates + reallocates the label buffer, even when the new text
+ * matches what's already on screen. Status bar refresh runs at 5 Hz
+ * across 7+ labels; most ticks set IDENTICAL strings (mesh count,
+ * battery %, gps state seldom change). strcmp is ~10 cycles vs the
+ * hundreds of cycles for invalidate + malloc + memcpy. */
+static inline void label_set_if_changed(lv_obj_t *lbl, const char *txt)
+{
+    const char *cur = lv_label_get_text(lbl);
+    if (cur != NULL && txt != NULL && strcmp(cur, txt) == 0) return;
+    lv_label_set_text(lbl, txt);
+}
+
 /* ── State ───────────────────────────────────────────────────────────── */
 
 typedef struct {
@@ -55,8 +70,15 @@ typedef struct {
     uint32_t  alert_clear_at_ms;   /* 0 → sticky / not active */
     uint32_t  last_tick_ms;
 
+    /* F-6: cache last-rendered HH:MM so we skip lv_label_set_text +
+     * its invalidate when the minute hasn't changed. Stored as
+     * (hour<<8 | minute) with high bit = "uninitialised". */
+    uint16_t  last_hhmm;
+
     status_bar_mode_t mode;
 } status_bar_t;
+
+#define HHMM_INVALID  0xFFFFu
 
 static status_bar_t s;
 
@@ -85,6 +107,7 @@ static uint32_t now_ms(void)
 void status_bar_init(lv_obj_t *screen)
 {
     memset(&s, 0, sizeof(s));
+    s.last_hhmm = HHMM_INVALID;   /* force first refresh_time() to paint */
 
     s.bar = lv_obj_create(screen);
     lv_obj_set_pos(s.bar, 0, 0);
@@ -138,20 +161,31 @@ static void refresh_time(void)
 {
     /* Wall clock = soft-RTC ticks anchored to the last set_unix from
      * SysDiag → Time / Meshtastic admin / GNSS sync. Falls back to
-     * uptime HH:MM when never synced so the cell never goes blank. */
-    char buf[8];
+     * uptime HH:MM when never synced so the cell never goes blank.
+     *
+     * F-6: only call lv_label_set_text when the displayed HH:MM
+     * actually changed.  status_bar_tick fires at 5 Hz throttle
+     * (200 ms); 12 of every 13 ticks would otherwise re-invalidate
+     * the time label with identical text — costs ~2 ms of render
+     * per iter on every view's idle floor. */
+    uint32_t hh, mm;
     if (wall_clock_is_synced()) {
         wall_clock_civil_t c;
         wall_clock_unix_to_civil(wall_clock_now_local(), &c);
-        snprintf(buf, sizeof(buf), "%02u:%02u",
-                 (unsigned)c.hour, (unsigned)c.minute);
+        hh = c.hour;
+        mm = c.minute;
     } else {
         uint32_t s_total = (uint32_t)(xTaskGetTickCount() * portTICK_PERIOD_MS / 1000);
-        uint32_t hh = (s_total / 3600) % 100;
-        uint32_t mm = (s_total / 60) % 60;
-        snprintf(buf, sizeof(buf), "%02lu:%02lu",
-                 (unsigned long)hh, (unsigned long)mm);
+        hh = (s_total / 3600) % 100;
+        mm = (s_total / 60) % 60;
     }
+    uint16_t hhmm = (uint16_t)((hh << 8) | (mm & 0xFFu));
+    if (hhmm == s.last_hhmm) return;
+    s.last_hhmm = hhmm;
+
+    char buf[8];
+    snprintf(buf, sizeof(buf), "%02lu:%02lu",
+             (unsigned long)hh, (unsigned long)mm);
     lv_label_set_text(s.time_lbl, buf);
 }
 
@@ -171,7 +205,7 @@ static void refresh_neighbours(void)
     char buf[12];
     if (n > 99) snprintf(buf, sizeof(buf), "Mesh:99+");
     else        snprintf(buf, sizeof(buf), "Mesh:%lu", (unsigned long)n);
-    lv_label_set_text(s.mesh_lbl, buf);
+    label_set_if_changed(s.mesh_lbl, buf);
     /* Colour: green if any neighbour, grey if 0. We don't yet track
      * per-neighbour last_heard age in aggregate. */
     lv_obj_set_style_text_color(s.mesh_lbl,
@@ -183,18 +217,18 @@ static void refresh_gps(void)
 {
     const teseo_state_t *t = teseo_get_state();
     if (!t || !t->online) {
-        lv_label_set_text(s.gps_lbl, "xGPS");
+        label_set_if_changed(s.gps_lbl, "xGPS");
         lv_obj_set_style_text_color(s.gps_lbl, ui_color(UI_COLOR_WARN_RED), 0);
         return;
     }
     if (t->fix_valid && t->num_sats >= 4) {
-        lv_label_set_text(s.gps_lbl, ".GPS");
+        label_set_if_changed(s.gps_lbl, ".GPS");
         lv_obj_set_style_text_color(s.gps_lbl, ui_color(UI_COLOR_ACCENT_SUCCESS), 0);
     } else if (t->num_sats > 0) {
-        lv_label_set_text(s.gps_lbl, "oGPS");
+        label_set_if_changed(s.gps_lbl, "oGPS");
         lv_obj_set_style_text_color(s.gps_lbl, ui_color(UI_COLOR_TEXT_SECONDARY), 0);
     } else {
-        lv_label_set_text(s.gps_lbl, "xGPS");
+        label_set_if_changed(s.gps_lbl, "xGPS");
         lv_obj_set_style_text_color(s.gps_lbl, ui_color(UI_COLOR_WARN_RED), 0);
     }
 }
@@ -203,20 +237,20 @@ static void refresh_unread(void)
 {
     uint32_t n = phoneapi_msgs_count();
     if (n == 0) {
-        lv_label_set_text(s.unread_lbl, "");
+        label_set_if_changed(s.unread_lbl, "");
         return;
     }
     char buf[8];
     if (n > 9) snprintf(buf, sizeof(buf), "M9+");
     else       snprintf(buf, sizeof(buf), "M%lu", (unsigned long)n);
-    lv_label_set_text(s.unread_lbl, buf);
+    label_set_if_changed(s.unread_lbl, buf);
 }
 
 static void refresh_battery(void)
 {
     const bq25622_state_t *b = bq25622_get_state();
     if (!b || !b->online) {
-        lv_label_set_text(s.batt_lbl, "---%");
+        label_set_if_changed(s.batt_lbl, "---%");
         lv_obj_set_style_text_color(s.batt_lbl, ui_color(UI_COLOR_TEXT_SECONDARY), 0);
         return;
     }
@@ -232,7 +266,7 @@ static void refresh_battery(void)
     snprintf(buf, sizeof(buf), "%c%d%%",
              charging ? '+' : '#',
              pct);
-    lv_label_set_text(s.batt_lbl, buf);
+    label_set_if_changed(s.batt_lbl, buf);
 
     lv_color_t col = ui_color(UI_COLOR_TEXT_PRIMARY);
     if      (pct < 5)  col = ui_color(UI_COLOR_WARN_RED);

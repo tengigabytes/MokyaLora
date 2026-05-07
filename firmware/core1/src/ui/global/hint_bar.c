@@ -54,12 +54,24 @@ void hint_bar_init(lv_obj_t *screen)
     s.right_lbl = make_label(s.bar, LV_ALIGN_RIGHT_MID, -4);
 }
 
+/* F-7: same-text guard. hint_bar_set is called on EVERY view transition
+ * (`view_router.c` line 198) and most transitions land on a view whose
+ * hints are identical to the previous owner's. Skipping the no-op
+ * lv_label_set_text avoids 3 redundant invalidates of the bottom-16 px
+ * strip per transition. */
+static inline void label_set_if_changed(lv_obj_t *lbl, const char *txt)
+{
+    const char *cur = lv_label_get_text(lbl);
+    if (cur != NULL && txt != NULL && strcmp(cur, txt) == 0) return;
+    lv_label_set_text(lbl, txt);
+}
+
 void hint_bar_set(const char *left, const char *ok, const char *right)
 {
     if (s.bar == NULL) return;
-    lv_label_set_text(s.left_lbl,  left  ? left  : "");
-    lv_label_set_text(s.ok_lbl,    ok    ? ok    : "");
-    lv_label_set_text(s.right_lbl, right ? right : "");
+    label_set_if_changed(s.left_lbl,  left  ? left  : "");
+    label_set_if_changed(s.ok_lbl,    ok    ? ok    : "");
+    label_set_if_changed(s.right_lbl, right ? right : "");
     bool any = (left && *left) || (ok && *ok) || (right && *right);
     if (any) lv_obj_clear_flag(s.bar, LV_OBJ_FLAG_HIDDEN);
     else     lv_obj_add_flag(s.bar, LV_OBJ_FLAG_HIDDEN);
@@ -68,9 +80,9 @@ void hint_bar_set(const char *left, const char *ok, const char *right)
 void hint_bar_clear(void)
 {
     if (s.bar == NULL) return;
-    lv_label_set_text(s.left_lbl,  "");
-    lv_label_set_text(s.ok_lbl,    "");
-    lv_label_set_text(s.right_lbl, "");
+    label_set_if_changed(s.left_lbl,  "");
+    label_set_if_changed(s.ok_lbl,    "");
+    label_set_if_changed(s.right_lbl, "");
     lv_obj_add_flag(s.bar, LV_OBJ_FLAG_HIDDEN);
 }
 
