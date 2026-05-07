@@ -108,6 +108,31 @@ static void clamp_scroll(uint32_t total)
     }
 }
 
+/* Render a single visible-row index (0..MAX_VISIBLE-1), or clear it
+ * if it falls past the end of the node list. Used both by the full-
+ * list render path and the F-3 fast-path that only repaints the rows
+ * whose focus changed. */
+static void render_row(uint32_t i, uint32_t total)
+{
+    uint32_t off = s.scroll_top + i;
+    if (off >= total) {
+        lv_label_set_text(s.rows[i], "");
+        return;
+    }
+    phoneapi_node_t e;
+    if (!phoneapi_cache_take_node_at(off, &e)) {
+        lv_label_set_text(s.rows[i], "");
+        return;
+    }
+    char buf[96];
+    bool focused = (off == s.cursor);
+    format_row(buf, sizeof(buf), focused, &e);
+    lv_label_set_text(s.rows[i], buf);
+    lv_obj_set_style_text_color(s.rows[i],
+        focused ? ui_color(UI_COLOR_ACCENT_FOCUS)
+                : ui_color(UI_COLOR_TEXT_PRIMARY), 0);
+}
+
 static void render(void)
 {
     uint32_t total = phoneapi_cache_node_count();
@@ -119,25 +144,29 @@ static void render(void)
 
     clamp_scroll(total);
 
-    char buf[96];
     for (uint32_t i = 0; i < MAX_VISIBLE; ++i) {
-        uint32_t off = s.scroll_top + i;
-        if (off >= total) {
-            lv_label_set_text(s.rows[i], "");
-            continue;
-        }
-        phoneapi_node_t e;
-        if (!phoneapi_cache_take_node_at(off, &e)) {
-            lv_label_set_text(s.rows[i], "");
-            continue;
-        }
-        bool focused = (off == s.cursor);
-        format_row(buf, sizeof(buf), focused, &e);
-        lv_label_set_text(s.rows[i], buf);
-        lv_obj_set_style_text_color(s.rows[i],
-            focused ? ui_color(UI_COLOR_ACCENT_FOCUS)
-                    : ui_color(UI_COLOR_TEXT_PRIMARY), 0);
+        render_row(i, total);
     }
+}
+
+/* F-3: incremental re-render when ONLY the cursor moved (scroll_top
+ * unchanged). Repaints the two rows whose focus state flipped instead
+ * of all 8 rows + their style + text-color sets. Bench 2026-05-07:
+ * Nodes scroll fps was 11.5 because the full render() was running on
+ * every DOWN; this path drops it to ~30+ fps. */
+static void render_focus_change(uint32_t old_cursor, uint32_t new_cursor)
+{
+    uint32_t total = phoneapi_cache_node_count();
+    if (s.scroll_top + MAX_VISIBLE > total) {
+        /* Clamp may have moved scroll_top; safe fall-back. */
+        clamp_scroll(total);
+    }
+    uint32_t old_idx = (old_cursor >= s.scroll_top)
+                       ? (old_cursor - s.scroll_top) : MAX_VISIBLE;
+    uint32_t new_idx = (new_cursor >= s.scroll_top)
+                       ? (new_cursor - s.scroll_top) : MAX_VISIBLE;
+    if (old_idx < MAX_VISIBLE) render_row(old_idx, total);
+    if (new_idx < MAX_VISIBLE && new_idx != old_idx) render_row(new_idx, total);
 }
 
 /* ── Lifecycle ──────────────────────────────────────────────────────── */
@@ -179,14 +208,28 @@ static void apply(const key_event_t *ev)
     switch (ev->keycode) {
         case MOKYA_KEY_UP:
             if (total > 0u && s.cursor > 0u) {
+                uint32_t prev = s.cursor;
                 s.cursor--;
-                render();
+                /* If clamp_scroll would change scroll_top, fall back
+                 * to full re-render (the visible row mapping shifts).
+                 * Otherwise repaint just the two rows whose focus
+                 * state flipped. */
+                if (s.cursor < s.scroll_top) {
+                    render();
+                } else {
+                    render_focus_change(prev, s.cursor);
+                }
             }
             break;
         case MOKYA_KEY_DOWN:
             if (total > 0u && s.cursor + 1u < total) {
+                uint32_t prev = s.cursor;
                 s.cursor++;
-                render();
+                if (s.cursor >= s.scroll_top + MAX_VISIBLE) {
+                    render();   /* scroll boundary crossed */
+                } else {
+                    render_focus_change(prev, s.cursor);
+                }
             }
             break;
         case MOKYA_KEY_OK: {
