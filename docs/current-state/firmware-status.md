@@ -75,6 +75,7 @@ For full narrative history see `docs/archive/phase2-log.md`.
 | `test_l1_dm_timestamp.py` | Phase 9b | 5/5 PASS |
 | `test_l1_notif_stress.py` | Phase 8 | 7/7 PASS (event_modes reset to firmware default at T2 entry) |
 | `run_l1_suite.sh` (master) | — | **7/7 tests, 56/56 criteria PASS** — 2026-05-07 post P0-4 fix |
+| `test_l1_persist_latency.py` | M-6 | Informational. dm_persist mean 57 ms / max 187 ms; lru mean 7 ms / max 74 ms; notif mean 10 ms / max 76 ms (30 saves each). |
 | `test_ipc_config.sh` | B3 | PASS (all 4 phases) |
 
 ---

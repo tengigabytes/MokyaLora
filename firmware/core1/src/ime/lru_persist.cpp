@@ -28,6 +28,7 @@ extern "C" {
 #include "c1_storage.h"
 #include "../../lfs/lfs.h"
 #include "mokya_trace.h"
+#include "pico/time.h"
 }
 
 #define LRU_PERSIST_PATH    "/.mie_lru.bin"
@@ -39,6 +40,13 @@ volatile uint32_t g_lru_persist_loads    __attribute__((used)) = 0u;
 volatile uint32_t g_lru_persist_failures __attribute__((used)) = 0u;
 volatile int32_t  g_lru_persist_last_err __attribute__((used)) = 0;
 volatile uint32_t g_lru_persist_bytes    __attribute__((used)) = 0u;
+
+/* M-6 latency stats — see dm_persist.c for the rationale. */
+volatile uint32_t g_lru_persist_save_us_last __attribute__((used)) = 0u;
+volatile uint32_t g_lru_persist_save_us_min  __attribute__((used)) = UINT32_MAX;
+volatile uint32_t g_lru_persist_save_us_max  __attribute__((used)) = 0u;
+volatile uint32_t g_lru_persist_save_us_sum_lo __attribute__((used)) = 0u;
+volatile uint32_t g_lru_persist_save_us_sum_hi __attribute__((used)) = 0u;
 
 /* SWD-driven save trigger drained inside the IME task tripwire. */
 volatile uint32_t g_lru_save_force_request __attribute__((used)) = 0u;
@@ -154,6 +162,7 @@ extern "C" bool lru_persist_save(mie::ImeLogic *ime)
         return false;
     }
 
+    uint32_t t0 = time_us_32();
     c1_storage_file_t f;
     if (!c1_storage_open(&f, LRU_PERSIST_PATH,
                          LFS_O_WRONLY | LFS_O_CREAT | LFS_O_TRUNC)) {
@@ -170,6 +179,13 @@ extern "C" bool lru_persist_save(mie::ImeLogic *ime)
         g_lru_persist_last_err = (rc < 0) ? rc : LFS_ERR_IO;
         return false;
     }
+    uint32_t dt = time_us_32() - t0;
+    g_lru_persist_save_us_last = dt;
+    if (dt < g_lru_persist_save_us_min) g_lru_persist_save_us_min = dt;
+    if (dt > g_lru_persist_save_us_max) g_lru_persist_save_us_max = dt;
+    uint32_t prev_lo = g_lru_persist_save_us_sum_lo;
+    g_lru_persist_save_us_sum_lo = prev_lo + dt;
+    if (g_lru_persist_save_us_sum_lo < prev_lo) g_lru_persist_save_us_sum_hi++;
     g_lru_persist_saves++;
     g_lru_persist_bytes = (uint32_t)need;
     return true;

@@ -11,6 +11,7 @@
 #include "c1_storage.h"
 #include "../../lfs/lfs.h"
 #include "mokya_trace.h"
+#include "pico/time.h"
 
 /* ── State ─────────────────────────────────────────────────────────── */
 
@@ -27,6 +28,17 @@ volatile uint32_t g_dm_persist_failures __attribute__((used)) = 0u;
 volatile int32_t  g_dm_persist_last_err __attribute__((used)) = 0;
 volatile uint32_t g_dm_persist_flushes  __attribute__((used)) = 0u;
 volatile uint32_t g_dm_persist_orphans_unlinked __attribute__((used)) = 0u;
+
+/* M-6 latency stats — aggregated end-to-end save µs (open + write + close).
+ * Full ring would be ~256 B and the .bss budget is ~600 B over the MSP
+ * guard right now, so we accumulate min/max/sum-64 instead and compute
+ * mean externally as (sum / count). last-µs gives a spot-check value.
+ * count source is the existing g_dm_persist_saves counter. */
+volatile uint32_t g_dm_persist_save_us_last __attribute__((used)) = 0u;
+volatile uint32_t g_dm_persist_save_us_min  __attribute__((used)) = UINT32_MAX;
+volatile uint32_t g_dm_persist_save_us_max  __attribute__((used)) = 0u;
+volatile uint32_t g_dm_persist_save_us_sum_lo __attribute__((used)) = 0u;
+volatile uint32_t g_dm_persist_save_us_sum_hi __attribute__((used)) = 0u;
 
 /* Test-only SWD-trigger for synchronous flush. Bridge_task polls and
  * calls dm_persist_flush_now when request != done. Avoids 30 s timer
@@ -180,6 +192,7 @@ bool dm_persist_save_peer(uint32_t peer_node_id)
     char path[DM_PERSIST_PATH_MAX];
     format_path(path, sizeof(path), peer_node_id);
 
+    uint32_t t0 = time_us_32();
     c1_storage_file_t f;
     if (!c1_storage_open(&f, path,
                          LFS_O_WRONLY | LFS_O_CREAT | LFS_O_TRUNC)) {
@@ -197,6 +210,13 @@ bool dm_persist_save_peer(uint32_t peer_node_id)
               (unsigned long)peer_node_id, rc, (unsigned)closed);
         return false;
     }
+    uint32_t dt = time_us_32() - t0;
+    g_dm_persist_save_us_last = dt;
+    if (dt < g_dm_persist_save_us_min) g_dm_persist_save_us_min = dt;
+    if (dt > g_dm_persist_save_us_max) g_dm_persist_save_us_max = dt;
+    uint32_t prev_lo = g_dm_persist_save_us_sum_lo;
+    g_dm_persist_save_us_sum_lo = prev_lo + dt;
+    if (g_dm_persist_save_us_sum_lo < prev_lo) g_dm_persist_save_us_sum_hi++;
     g_dm_persist_saves++;
     TRACE("dm_p", "saved", "peer=%lu count=%u",
           (unsigned long)peer_node_id, (unsigned)s_record.count);

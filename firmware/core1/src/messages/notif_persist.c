@@ -10,6 +10,7 @@
 #include "c1_storage.h"
 #include "../../lfs/lfs.h"
 #include "mokya_trace.h"
+#include "pico/time.h"
 
 #define NOTIF_PERSIST_FLUSH_PERIOD_MS  5000u   /* 5 s debounce */
 
@@ -26,6 +27,13 @@ volatile int32_t  g_notif_persist_last_err __attribute__((used)) = 0;
 /* SWD synchronous-flush trigger for tests. */
 volatile uint32_t g_notif_persist_flush_request __attribute__((used)) = 0u;
 volatile uint32_t g_notif_persist_flush_done    __attribute__((used)) = 0u;
+
+/* M-6 latency stats — see dm_persist.c for the rationale. */
+volatile uint32_t g_notif_persist_save_us_last __attribute__((used)) = 0u;
+volatile uint32_t g_notif_persist_save_us_min  __attribute__((used)) = UINT32_MAX;
+volatile uint32_t g_notif_persist_save_us_max  __attribute__((used)) = 0u;
+volatile uint32_t g_notif_persist_save_us_sum_lo __attribute__((used)) = 0u;
+volatile uint32_t g_notif_persist_save_us_sum_hi __attribute__((used)) = 0u;
 
 /* IEEE-CRC32 (poly 0xEDB88320) — small table-less variant. Settings
  * are <100 B so per-byte loop is fine; saves ~1 KB of code that a
@@ -56,6 +64,7 @@ bool notif_persist_flush_now(void)
     s_record.crc32    = crc32_calc((const uint8_t *)&s_record.body,
                                     sizeof(s_record.body));
 
+    uint32_t t0 = time_us_32();
     c1_storage_file_t f;
     if (!c1_storage_open(&f, NOTIF_PERSIST_PATH,
                          LFS_O_WRONLY | LFS_O_CREAT | LFS_O_TRUNC)) {
@@ -74,6 +83,13 @@ bool notif_persist_flush_now(void)
         notification_settings_dirty();
         return false;
     }
+    uint32_t dt = time_us_32() - t0;
+    g_notif_persist_save_us_last = dt;
+    if (dt < g_notif_persist_save_us_min) g_notif_persist_save_us_min = dt;
+    if (dt > g_notif_persist_save_us_max) g_notif_persist_save_us_max = dt;
+    uint32_t prev_lo = g_notif_persist_save_us_sum_lo;
+    g_notif_persist_save_us_sum_lo = prev_lo + dt;
+    if (g_notif_persist_save_us_sum_lo < prev_lo) g_notif_persist_save_us_sum_hi++;
     g_notif_persist_saves++;
     TRACE("notif_p", "saved", "ev=0x%04x ch_mask=0x%02x",
           (unsigned)live->event_modes,

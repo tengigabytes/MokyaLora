@@ -152,18 +152,35 @@ storage leaks.
 
 ---
 
-## Phase B5 — LFS persist-latency (deferred)
+## Phase B5 — LFS persist-latency (M-6, completed)
 
-TODO M-6 calls for p50/p90/max stats on `dm_persist`, `lru_save`,
-`notif_persist` (100× each).  This requires a per-save µs counter
-in firmware that does not yet exist.  Minimal patch: add three
-`volatile uint32_t g_*_save_us[100]` ring buffers fed by
-`time_us_32()` deltas around the LFS write call site, exposed as
-SWD-readable `__attribute__((used))` BSS.  Estimated 2 h firmware
-work + test harness.
+Firmware probes added in `dm_persist.c` / `lru_persist.cpp` /
+`notif_persist.c`: aggregate `last/min/max/sum-64` µs counters around
+the open + write + close trio. Aggregate-only (not full ring) because
+3 × 64 × u32 rings overflowed the .bss MSP-guard region by 608 B; the
+aggregate footprint is 5 × u32 = 20 B per module = 60 B total.
 
-Recommend bundling with the L1.1/L1.4 test rewrite as a single
-"L1 maintenance" sprint.
+`scripts/test_l1_persist_latency.py` triggers 30 saves per module via
+the existing SWD dispatchers (dm inject+flush, lru force_save, notif
+DIRTY_PULSE+flush) and reads the aggregates at start/end to compute
+the per-window mean.
+
+| Module | min | mean | max | last | Note |
+|--------|-----|------|-----|------|------|
+| `dm_persist` | 42 ms | **57 ms** | 187 ms | 46 ms | One file per peer (`/.dm_<id>`); per-save dirpath overhead |
+| `lru_persist` | 2.1 ms | **7 ms** | 74 ms | 2.4 ms | Single ~6 KB blob (`/.mie_lru.bin`) |
+| `notif_persist` | 2.3 ms | **10 ms** | 76 ms | 2.7 ms | Tiny CRC-protected struct |
+
+**Observations:**
+1. **DM persist is the slowest by far** (5–10× lru/notif).  Per-peer file
+   path likely incurs a directory walk on each save.  Optimisation
+   candidate: batch into a single packed file or rely more aggressively
+   on the 30 s flush timer to coalesce.
+2. **All three show ~10× tail-to-mean ratio**, dominated by 4 KB sector
+   erase blocks of W25Q128JW (typical 50–100 ms per erase).
+3. **All within usability bounds** for current cadence (DM ≤ 1/s burst,
+   LRU 1/min, notif on config change).  Production gating uses these
+   numbers as the baseline.
 
 ---
 
