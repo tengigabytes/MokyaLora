@@ -18,6 +18,7 @@
 #include "lru_persist.h"
 #include "mokya_trace.h"
 #include "view_router.h"
+#include "watchdog_task.h"
 
 #include <cstring>
 #include <new>
@@ -232,6 +233,13 @@ void ime_task_fn(void *) {
     bool     lru_load_attempted    = false;
 
     for (;;) {
+        /* W-1 per-task heartbeat. Bumped at the top of each iteration
+         * (before any potentially-blocking call) so wd_task can detect
+         * an ime_task hang. Skipped while SWD freeze hook is set. */
+        if (g_mokya_wd_test_freeze_ime == 0u) {
+            __atomic_add_fetch(&g_ime_heartbeat, 1u, __ATOMIC_RELAXED);
+        }
+
         /* Phase 7 — Best-effort LRU restore once c1_storage is mounted.
          * Bridge_task initialises LFS; this loop polls until the mount
          * succeeds, then takes the snapshot mutex and pulls the saved

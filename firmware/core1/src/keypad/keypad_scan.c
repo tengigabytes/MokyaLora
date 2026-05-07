@@ -32,6 +32,7 @@
 #include "keymap_matrix.h"
 #include "key_event.h"
 #include "notification.h"
+#include "watchdog_task.h"
 
 #include "hardware/pio.h"
 #include "hardware/dma.h"
@@ -349,7 +350,11 @@ void keypad_scan_task(void *pv)
             }
         }
 
-        g_kp_scan_tick++;
+        /* W-1 per-task heartbeat (reuses g_kp_scan_tick). Skipped while
+         * SWD freeze hook is set so wd_task can be regression-tested. */
+        if (g_mokya_wd_test_freeze_kpscan == 0u) {
+            g_kp_scan_tick++;
+        }
         vTaskDelayUntil(&last_wake, period);
     }
 }

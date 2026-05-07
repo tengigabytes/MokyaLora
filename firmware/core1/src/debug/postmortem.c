@@ -88,6 +88,35 @@ void mokya_pm_snapshot_silent(uint32_t c0_heartbeat,
     __atomic_store_n(&pm->magic, MOKYA_PM_MAGIC, __ATOMIC_RELEASE);
 }
 
+void mokya_pm_snapshot_silent_named(uint32_t c0_heartbeat,
+                                    uint32_t wd_state,
+                                    uint32_t wd_silent_max,
+                                    uint32_t wd_pause,
+                                    const char *task_name)
+{
+    mokya_postmortem_t *pm = &g_ipc_shared.postmortem_c1;
+    if (pm->magic == MOKYA_PM_MAGIC) return;
+
+    memset(pm, 0, sizeof(*pm));
+    pm->cause         = (uint32_t)MOKYA_PM_CAUSE_WD_SILENT;
+    pm->timestamp_us  = timer_hw->timerawl;
+    pm->core          = 1;
+    pm->c0_heartbeat  = c0_heartbeat;
+    pm->wd_state      = wd_state;
+    pm->wd_silent_max = wd_silent_max;
+    pm->wd_pause      = wd_pause;
+    /* Copy explicit name (truncated to fit) instead of reading the
+     * currently-running task's name (always "wd"). */
+    if (task_name != NULL) {
+        for (uint8_t i = 0; i < MOKYA_PM_TASK_NAME_MAX - 1; ++i) {
+            char c = task_name[i];
+            if (c == '\0') break;
+            pm->task_name[i] = c;
+        }
+    }
+    __atomic_store_n(&pm->magic, MOKYA_PM_MAGIC, __ATOMIC_RELEASE);
+}
+
 /* Common fault path. `frame` points at the 8-word stacked exception
  * frame on whichever stack was active at fault entry; `cause` is one
  * of MOKYA_PM_CAUSE_*; `exc_return` is the value of LR at handler

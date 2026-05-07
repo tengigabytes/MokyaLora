@@ -11,10 +11,46 @@
 
 volatile uint32_t g_wd_state;
 
+/* W-1 per-task heartbeats. Each critical task bumps its own counter
+ * once per loop iteration. wd_task watches all of them. */
+volatile uint32_t g_bridge_heartbeat __attribute__((used));
+volatile uint32_t g_ime_heartbeat    __attribute__((used));
+
+/* SWD-pokeable freeze flags for regression testing each task's wd path. */
+volatile uint32_t g_mokya_wd_test_freeze_bridge __attribute__((used));
+volatile uint32_t g_mokya_wd_test_freeze_lvgl   __attribute__((used));
+volatile uint32_t g_mokya_wd_test_freeze_ime    __attribute__((used));
+volatile uint32_t g_mokya_wd_test_freeze_kpscan __attribute__((used));
+
+/* Borrow existing counters (defined in their own TUs). */
+extern volatile uint32_t g_lvgl_iter_count;
+extern volatile uint32_t g_kp_scan_tick;
+
 #define WD_STATE_KICK         (1u << 24)
 #define WD_STATE_PAUSED_KICK  (2u << 24)
 #define WD_STATE_SILENT       (3u << 24)
 #define WD_STATE_COUNT_MASK   0x00FFFFFFu
+
+/* Per-task watch state. Last-seen counter values + how many ticks
+ * since they last advanced. Order matters only for postmortem
+ * task_name resolution: first-stalled wins. */
+typedef struct {
+    const char       *name;
+    volatile uint32_t *hb;
+    uint32_t          last_seen;
+    uint16_t          silent_ticks;
+} wd_watch_t;
+
+static wd_watch_t s_watched[] = {
+    /* Core 0 first — the existing 7-second total budget assumes this
+     * is the dominant failure mode in production. */
+    { "c0",     &g_ipc_shared.c0_heartbeat, 0u, 0u },
+    { "bridge", &g_bridge_heartbeat,        0u, 0u },
+    { "lvgl",   &g_lvgl_iter_count,         0u, 0u },
+    { "ime",    &g_ime_heartbeat,           0u, 0u },
+    { "kpscan", &g_kp_scan_tick,            0u, 0u },
+};
+#define WD_WATCH_N  (sizeof(s_watched) / sizeof(s_watched[0]))
 
 static TaskHandle_t s_handle;
 
@@ -28,21 +64,31 @@ static void wd_task(void *pv)
      * while a J-Link halts the CPU for SWD inspection. */
     watchdog_enable(WD_HW_TIMEOUT_MS, /*pause_on_debug=*/true);
 
-    uint32_t last_seen   = __atomic_load_n(&g_ipc_shared.c0_heartbeat,
-                                           __ATOMIC_RELAXED);
-    uint32_t silent_ticks = 0;
+    /* Prime last_seen for every watched counter. */
+    for (uint32_t i = 0; i < WD_WATCH_N; i++) {
+        s_watched[i].last_seen =
+            __atomic_load_n(s_watched[i].hb, __ATOMIC_RELAXED);
+        s_watched[i].silent_ticks = 0u;
+    }
 
     for (;;) {
-        uint32_t cur = __atomic_load_n(&g_ipc_shared.c0_heartbeat,
-                                       __ATOMIC_RELAXED);
         uint32_t paused = __atomic_load_n(&g_ipc_shared.wd_pause,
                                           __ATOMIC_RELAXED);
 
-        if (cur != last_seen) {
-            last_seen    = cur;
-            silent_ticks = 0;
-        } else {
-            silent_ticks++;
+        /* Walk every watched counter. Find the worst silent_ticks (= the
+         * task that's been stalled longest) for postmortem reporting. */
+        const wd_watch_t *worst = &s_watched[0];
+        for (uint32_t i = 0; i < WD_WATCH_N; i++) {
+            uint32_t cur = __atomic_load_n(s_watched[i].hb, __ATOMIC_RELAXED);
+            if (cur != s_watched[i].last_seen) {
+                s_watched[i].last_seen    = cur;
+                s_watched[i].silent_ticks = 0u;
+            } else {
+                s_watched[i].silent_ticks++;
+            }
+            if (s_watched[i].silent_ticks > worst->silent_ticks) {
+                worst = &s_watched[i];
+            }
         }
 
         uint32_t cnt = (g_wd_state & WD_STATE_COUNT_MASK);
@@ -52,16 +98,14 @@ static void wd_task(void *pv)
             watchdog_update();
             cnt = (cnt + 1) & WD_STATE_COUNT_MASK;
             g_wd_state = WD_STATE_PAUSED_KICK | cnt;
-        } else if (silent_ticks >= WD_SILENT_LIMIT_TICKS) {
-            /* Real Core 0 hang. Snapshot state into the cross-reset
-             * postmortem slot so the post-reset boot can surface a
-             * causal report, then stop kicking — HW watchdog (3 s)
-             * wins. mokya_pm_snapshot_silent is first-event-wins so
-             * we re-arm only on the transition tick (g_wd_state high
-             * byte just changed). */
+        } else if (worst->silent_ticks >= WD_SILENT_LIMIT_TICKS) {
+            /* A real hang. Snapshot the worst-stalled task's name into
+             * the postmortem slot, stop kicking, let HW watchdog reset
+             * the chip. First-event-wins inside snapshot_silent. */
             if ((g_wd_state >> 24) != (WD_STATE_SILENT >> 24)) {
-                mokya_pm_snapshot_silent(cur, g_wd_state, silent_ticks,
-                                         paused);
+                mokya_pm_snapshot_silent_named(
+                    worst->last_seen, g_wd_state,
+                    worst->silent_ticks, paused, worst->name);
             }
             g_wd_state = WD_STATE_SILENT | cnt;
         } else {

@@ -39,6 +39,18 @@ void mokya_pm_snapshot_silent(uint32_t c0_heartbeat,
                               uint32_t wd_silent_max,
                               uint32_t wd_pause);
 
+/* W-1 variant: same capture path but takes the stalled task's name
+ * explicitly (rather than reading the running task's name via
+ * pcTaskGetName, which would always be wd_task itself). The name
+ * argument is copied into mokya_postmortem_t.task_name truncated to
+ * MOKYA_PM_TASK_NAME_MAX-1 bytes. NULL `task_name` is treated as
+ * empty string. */
+void mokya_pm_snapshot_silent_named(uint32_t c0_heartbeat,
+                                    uint32_t wd_state,
+                                    uint32_t wd_silent_max,
+                                    uint32_t wd_pause,
+                                    const char *task_name);
+
 /* Print and clear any pending postmortem record left by the previous
  * boot. Safe to call before SEGGER_RTT_Init(); writes go through TRACE
  * which init's RTT lazily. */

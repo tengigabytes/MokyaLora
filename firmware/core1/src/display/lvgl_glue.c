@@ -37,6 +37,7 @@
 #include "lm27965.h"
 #include "ipc_protocol.h"
 #include "power_state.h"
+#include "watchdog_task.h"
 
 #include "lvgl.h"
 
@@ -253,7 +254,13 @@ static void lvgl_task(void *arg)
         uint32_t tick_dt   = tick_us_t - timer_us;
         uint32_t total_us  = tick_us_t - iter_t0;
 
-        g_lvgl_iter_count++;
+        /* W-1 per-task heartbeat (reuses g_lvgl_iter_count). Skipping
+         * the increment when the SWD freeze hook is set lets
+         * test_l1_watchdog_chain_per_task simulate a frozen lvgl_task
+         * without actually halting it. */
+        if (g_mokya_wd_test_freeze_lvgl == 0u) {
+            g_lvgl_iter_count++;
+        }
         g_lvgl_render_us_total += render_us;
         g_lvgl_flush_us_total += flush_us;
         g_lvgl_tick_us_total += tick_dt;

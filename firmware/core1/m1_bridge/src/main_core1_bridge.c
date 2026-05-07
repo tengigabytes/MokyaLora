@@ -692,6 +692,15 @@ static void bridge_task(void *pv)
          * unless the SWD host has set g_mokya_pm_test_force_fault. */
         mokya_pm_test_poll();
 
+        /* W-1 per-task heartbeat. Bumped once per loop iteration so
+         * wd_task can detect a bridge_task hang (mutex inversion,
+         * infinite loop, USB stack lockup). Skipped when the SWD
+         * freeze hook is set so test_l1_watchdog_chain_per_task can
+         * regression-test this path. */
+        if (g_mokya_wd_test_freeze_bridge == 0u) {
+            __atomic_add_fetch(&g_bridge_heartbeat, 1u, __ATOMIC_RELAXED);
+        }
+
         if (!did_work) {
             /* No data in either direction — block until doorbell fires
              * (Core 0 pushed new ring data) or 10 ms timeout (handles

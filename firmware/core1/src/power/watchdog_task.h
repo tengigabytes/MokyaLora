@@ -57,6 +57,31 @@ extern "C" {
  * (wd_task local), not stored separately. */
 extern volatile uint32_t g_wd_state;
 
+/* W-1 per-task heartbeats — Core 1 task-level liveness watch.
+ *
+ * wd_task watches each of these in addition to g_ipc_shared.c0_heartbeat.
+ * Each critical task increments its own counter once per loop iteration
+ * (atomic relaxed; cost ~5 cycles). If ANY counter stalls for
+ * WD_SILENT_LIMIT_TICKS, wd_task captures cause=WD_SILENT into the
+ * postmortem c1 slot with task_name set to the stalled task's name,
+ * then stops kicking → HW watchdog fires.
+ *
+ * Counters that already exist elsewhere (g_lvgl_iter_count, g_kp_scan_tick)
+ * are reused — wd_task references them directly. Only bridge_task and
+ * ime_task need new counters here.
+ */
+extern volatile uint32_t g_bridge_heartbeat;
+extern volatile uint32_t g_ime_heartbeat;
+
+/* SWD-pokeable freeze hooks for testing the wd chain per task. When
+ * non-zero, the corresponding task's heartbeat-bump is skipped (the
+ * task itself keeps running but appears silent to wd_task). Mirrors
+ * the existing g_mokya_wd_test_freeze_heartbeat for Core 0. */
+extern volatile uint32_t g_mokya_wd_test_freeze_bridge;
+extern volatile uint32_t g_mokya_wd_test_freeze_lvgl;
+extern volatile uint32_t g_mokya_wd_test_freeze_ime;
+extern volatile uint32_t g_mokya_wd_test_freeze_kpscan;
+
 /* Create the watchdog task. Returns pdPASS on success.  Idempotent —
  * second call is a no-op. */
 BaseType_t watchdog_task_start(UBaseType_t priority);
