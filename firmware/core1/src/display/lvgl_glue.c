@@ -44,6 +44,7 @@
 #include "task.h"
 
 #include "mokya_trace.h"
+#include "pico/time.h"
 
 /* ── Framebuffer ─────────────────────────────────────────────────────────── *
  * 240 x 320 x 2 B/px = 153 600 B = exactly 150 KB. Lives in the dedicated
@@ -55,6 +56,29 @@
 
 static uint16_t __attribute__((section(".framebuffer"), aligned(4)))
     s_framebuffer[FB_PIXELS];
+
+/* P0-4 boot-regression breadcrumb. */
+volatile uint32_t g_lvgl_init_stage __attribute__((used)) = 0;
+
+/* FPS/perf accumulators — RTT can drop events under burst, so we
+ * keep monotonic SWD-readable counters in .bss for precise sampling.
+ * Read at start, wait N seconds, read at end → delta gives exact fps,
+ * mean stage timings, and worst-case extremes. */
+volatile uint32_t g_lvgl_iter_count           __attribute__((used)) = 0u;
+volatile uint32_t g_lvgl_render_us_total      __attribute__((used)) = 0u;
+volatile uint32_t g_lvgl_flush_us_total       __attribute__((used)) = 0u;
+volatile uint32_t g_lvgl_tick_us_total        __attribute__((used)) = 0u;
+volatile uint32_t g_lvgl_dirty_px_total       __attribute__((used)) = 0u;
+volatile uint32_t g_lvgl_flush_count_total    __attribute__((used)) = 0u;
+volatile uint32_t g_lvgl_max_render_us        __attribute__((used)) = 0u;
+volatile uint32_t g_lvgl_max_flush_us         __attribute__((used)) = 0u;
+volatile uint32_t g_lvgl_max_period_us        __attribute__((used)) = 0u;
+volatile uint32_t g_lvgl_max_iter_total_us    __attribute__((used)) = 0u;
+volatile uint32_t g_lvgl_last_iter_start_us   __attribute__((used)) = 0u;
+/* Per-flush accumulator updated from the flush_cb path. */
+volatile uint32_t g_lvgl_flush_us_accum       __attribute__((used)) = 0u;
+volatile uint32_t g_lvgl_flush_px_accum       __attribute__((used)) = 0u;
+volatile uint32_t g_lvgl_flush_count_accum    __attribute__((used)) = 0u;
 
 /* ── Tick source ─────────────────────────────────────────────────────────── */
 static uint32_t lvgl_tick_get_ms(void)
@@ -75,28 +99,20 @@ static void lvgl_flush_cb(lv_display_t *disp,
     int rect_h = (int)area->y2 - (int)area->y1 + 1;
     TRACE("lvgl", "flush_start", "w=%d,h=%d", rect_w, rect_h);
 
+    uint32_t t0 = time_us_32();
     display_flush_rect_strided((uint16_t)area->x1, (uint16_t)area->y1,
                                (uint16_t)area->x2, (uint16_t)area->y2,
                                (const uint16_t *)px_map,
                                (uint16_t)DISPLAY_W);
+    uint32_t dt = time_us_32() - t0;
+    g_lvgl_flush_us_accum += dt;
+    g_lvgl_flush_px_accum += (uint32_t)(rect_w * rect_h);
+    g_lvgl_flush_count_accum++;
+    if (dt > g_lvgl_max_flush_us) g_lvgl_max_flush_us = dt;
 
     TRACE_BARE("lvgl", "flush_done");
     lv_display_flush_ready(disp);
 }
-
-/* P0-4 boot-regression breadcrumb. Each milestone in lvgl_task increments
- * this counter so SWD can see exactly where the task is parked when no UI
- * comes up. Stages:
- *   1 = task entry
- *   2 = display_init() returned true
- *   3 = lm27965_init() returned
- *   4 = lv_init() returned
- *   5 = lv_display_create() returned non-NULL
- *   6 = display buffers + flush_cb wired
- *   7 = view_router_init() about to be called
- *   8 = view_router_init() returned (success path)
- *   9 = lv_mem_monitor entered (main loop running) */
-volatile uint32_t g_lvgl_init_stage __attribute__((used)) = 0;
 
 /* ── LVGL service task ──────────────────────────────────────────────────── */
 static void lvgl_task(void *arg)
@@ -184,10 +200,38 @@ static void lvgl_task(void *arg)
         }
 
         TRACE_BARE("lvgl", "iter_start");
+        uint32_t iter_t0 = time_us_32();
+        uint32_t flush_us_before = g_lvgl_flush_us_accum;
+        uint32_t flush_count_before = g_lvgl_flush_count_accum;
+        uint32_t flush_px_before = g_lvgl_flush_px_accum;
+
         uint32_t next = lv_timer_handler();
+        uint32_t timer_us = time_us_32();
         TRACE_BARE("lvgl", "timer_done");
+
         view_router_tick();
+        uint32_t tick_us_t = time_us_32();
         TRACE_BARE("lvgl", "tick_done");
+
+        /* Compute per-iteration stats. */
+        uint32_t flush_us = g_lvgl_flush_us_accum - flush_us_before;
+        uint32_t render_us = (timer_us - iter_t0) - flush_us;
+        uint32_t tick_dt   = tick_us_t - timer_us;
+        uint32_t total_us  = tick_us_t - iter_t0;
+
+        g_lvgl_iter_count++;
+        g_lvgl_render_us_total += render_us;
+        g_lvgl_flush_us_total += flush_us;
+        g_lvgl_tick_us_total += tick_dt;
+        g_lvgl_flush_count_total += (g_lvgl_flush_count_accum - flush_count_before);
+        g_lvgl_dirty_px_total += (g_lvgl_flush_px_accum - flush_px_before);
+        if (render_us > g_lvgl_max_render_us) g_lvgl_max_render_us = render_us;
+        if (total_us > g_lvgl_max_iter_total_us) g_lvgl_max_iter_total_us = total_us;
+        if (g_lvgl_last_iter_start_us != 0u) {
+            uint32_t period = iter_t0 - g_lvgl_last_iter_start_us;
+            if (period > g_lvgl_max_period_us) g_lvgl_max_period_us = period;
+        }
+        g_lvgl_last_iter_start_us = iter_t0;
 
         uint32_t now_ms = lvgl_tick_get_ms();
         if ((now_ms - mon_last_ms) >= 5000u) {
@@ -201,10 +245,21 @@ static void lvgl_task(void *arg)
                   (unsigned)mon.frag_pct);
         }
 
-        if (next == LV_NO_TIMER_READY || next > 100u) {
-            next = 100u;
-        }
-        if (next < (uint32_t)LV_DEF_REFR_PERIOD) {
+        /* Wake-up cap. The original 100 ms cap was the FPS ceiling —
+         * idle workloads ran at ~9 fps even though render+flush only
+         * took ~13 ms per iter. Profiling 2026-05-07 (see
+         * docs/design-notes/fps-bottleneck-analysis.md):
+         *   100 ms cap →  9 fps idle / 11 fps active scroll  / 12 % CPU
+         *    33 ms cap → 24 fps idle / 24 fps active scroll  / 22 % CPU
+         *    16 ms cap → 31 fps idle / 44 fps active scroll  / 24 % CPU
+         * The 16 ms cap matches LVGL's LV_DEF_REFR_PERIOD floor and
+         * gives the smoothest UI; 33 ms is a balance point. The CPU
+         * cost is well below ACTIVE current (105 mA) noise floor, so
+         * 16 ms is the production default. Future enhancement (TODO
+         * F-1): replace this vTaskDelay with ulTaskNotifyTake driven
+         * by keypad / IME / IPC-RX producers — keeps idle CPU down
+         * while still waking ≤16 ms after any input. */
+        if (next == LV_NO_TIMER_READY || next > (uint32_t)LV_DEF_REFR_PERIOD) {
             next = (uint32_t)LV_DEF_REFR_PERIOD;
         }
         vTaskDelay(pdMS_TO_TICKS(next));
