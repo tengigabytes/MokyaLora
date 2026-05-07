@@ -78,6 +78,7 @@ For full narrative history see `docs/archive/phase2-log.md`.
 | `test_l1_persist_latency.py` | M-6 | Informational. dm_persist mean 57 ms / max 187 ms; lru mean 7 ms / max 74 ms; notif mean 10 ms / max 76 ms (30 saves each). |
 | `test_l1_lfs_truncate.py` | M-3 | 3/3 cycles PASS — N×J-Link reset never triggers an auto-format; LFS journaling is robust against ungraceful resets. |
 | `test_l1_lfs_meta_corrupt.py` | M-4 | 4/4 PASS — wipe LFS superblock (0x10C20000, 4 KB) → reboot → c1_storage_init detects + auto-formats; fresh self_test passes. **DESTRUCTIVE — wipes user data**. |
+| `test_l1_postmortem.py` | postmortem chain | 7/7 PASS — SWD-trigger `udf #0` via `g_mokya_pm_test_force_fault` → fault handler captures (cause=2 HARDFAULT, pc/sp/cfsr/hfsr all valid, 64 stack words) → SYSRESETREQ → boot surface clears magic, payload preserved at 0x2007FC80. **DESTRUCTIVE**. |
 | `test_ipc_config.sh` | B3 | PASS (all 4 phases) |
 
 ---
