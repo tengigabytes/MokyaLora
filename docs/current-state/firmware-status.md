@@ -81,6 +81,8 @@ For full narrative history see `docs/archive/phase2-log.md`.
 | `test_l1_postmortem.py` | postmortem chain | 7/7 PASS — SWD-trigger `udf #0` via `g_mokya_pm_test_force_fault` → fault handler captures (cause=2 HARDFAULT, pc/sp/cfsr/hfsr all valid, 64 stack words) → SYSRESETREQ → boot surface clears magic, payload preserved at 0x2007FC80. **DESTRUCTIVE**. |
 | `test_l1_watchdog_chain.py` | watchdog liveness | 9/9 PASS — set `g_mokya_wd_test_freeze_heartbeat=1` on Core 0 → idle hook stops bumping c0_heartbeat → wd_task on Core 1 detects 4 s silence → snapshots cause=WD_SILENT into postmortem c1 → stops kicking → HW watchdog (3 s) auto-resets the chip → boot surfaces the slot. **DESTRUCTIVE**. |
 | `test_l1_postmortem_c0.py` | Core 0 fault path | 6/6 PASS — JLink halt + `SetPC 0xFFFFFFFE` + go → Core 0 takes IACCVIOL (PC has Thumb bit clear, fetches unmapped) → MEMMANAGE → mokya_pm_fault_capture_c0 writes postmortem_c0 (0x2007FB00) with cause=3, core=0, pc=0xFFFFFFFE, cfsr=0x1 → SYSRESETREQ → boot surface clears magic. **DESTRUCTIVE**. |
+| `test_l1_postmortem_graceful.py` | graceful reboot | 3/3 PASS — `meshtastic --reboot` triggers Meshtastic admin reboot path → RebootNotifier::onReboot fires `mokya_pm_snapshot_graceful_reboot()` → postmortem c0 cause=7 (GRACEFUL_REBOOT). Distinguishes a soft reboot from a fault when triaging field unit reboot history. |
+| `test_l1_soak_mixed.py` | mixed-workload soak | Smoke (3 min): 0 errors, heap drift 0, 172 keys + 6 DMs + 1 forced LRU save processed. Single-threaded design (pylink doesn't tolerate concurrent SWD). Use `--hours 4` for full production soak. |
 | `test_ipc_config.sh` | B3 | PASS (all 4 phases) |
 
 ---
