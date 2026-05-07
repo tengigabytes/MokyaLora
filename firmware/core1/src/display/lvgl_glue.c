@@ -183,8 +183,11 @@ static void lvgl_task(void *arg)
             continue;
         }
 
+        TRACE_BARE("lvgl", "iter_start");
         uint32_t next = lv_timer_handler();
+        TRACE_BARE("lvgl", "timer_done");
         view_router_tick();
+        TRACE_BARE("lvgl", "tick_done");
 
         uint32_t now_ms = lvgl_tick_get_ms();
         if ((now_ms - mon_last_ms) >= 5000u) {

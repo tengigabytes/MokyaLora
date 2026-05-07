@@ -56,6 +56,7 @@ Test results: `docs/test-reports/2026-05-validation-report.md`.
 | C-1 | UI charter — document BACK semantic (returns to BOOT_HOME, not launcher) | Surfaced 2026-05-07 by `test_rtt_uxnav.py`. Currently undocumented in `docs/ui/00-design-charter.md` Global rules. | 0.5h |
 | C-2 | UI doc sync — UX coverage gaps | `docs/ui/10-status-bar.md` TX/RX still stubbed; `docs/ui/20-launcher-home.md` env-sensor (LPS22HH IPC) still pending; `docs/ui/01-page-architecture.md` notification + wall-clock pages already implemented but not yet recorded | 2h |
 | C-3 | Extend RTT UX coverage to IME composition + DM reply round-trip | Build on `test_rtt_uxnav.py`. Currently covers 6 view transitions; add IME compose → commit text → send DM via Messages → peer ACK on the same harness | 2h |
+| **F-1** | **lvgl_task notify-driven wake** | Input-to-screen latency 7–9 fps → 30–60 fps | `firmware/core1/src/display/lvgl_glue.c`, keypad/IME notify producers | RTT trace 2026-05-07 shows `vTaskDelay(100 ms)` clamp is the FPS ceiling — CPU busy is only 8–10 %. Replace final `vTaskDelay` with `ulTaskNotifyTake(timeout=next)`; keypad task / IME / IPC-UI mutators call `xTaskNotifyGive` on the lvgl handle. Cuts input-to-screen worst case from ≤ 100 ms to ≤ 16 ms. Full analysis in `docs/design-notes/fps-bottleneck-analysis.md`. | 1–2h |
 
 ---
 
