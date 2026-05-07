@@ -112,6 +112,17 @@ static void format_row(uint8_t idx, char *buf, size_t cap, bool focused)
              enc, extra);
 }
 
+static void render_row(uint8_t i)
+{
+    bool focused = (i == s.cursor);
+    char buf[96];
+    format_row(i, buf, sizeof(buf), focused);
+    lv_label_set_text(s.rows[i], buf);
+    lv_obj_set_style_text_color(s.rows[i],
+        focused ? ui_color(UI_COLOR_ACCENT_FOCUS)
+                : ui_color(UI_COLOR_TEXT_PRIMARY), 0);
+}
+
 static void render(void)
 {
     char hdr[64];
@@ -128,15 +139,15 @@ static void render(void)
              (unsigned)enabled, (unsigned)ROW_COUNT);
     lv_label_set_text(s.header, hdr);
 
-    char buf[96];
-    for (uint8_t i = 0; i < ROW_COUNT; ++i) {
-        bool focused = (i == s.cursor);
-        format_row(i, buf, sizeof(buf), focused);
-        lv_label_set_text(s.rows[i], buf);
-        lv_obj_set_style_text_color(s.rows[i],
-            focused ? ui_color(UI_COLOR_ACCENT_FOCUS)
-                    : ui_color(UI_COLOR_TEXT_PRIMARY), 0);
-    }
+    for (uint8_t i = 0; i < ROW_COUNT; ++i) render_row(i);
+}
+
+/* F-5: focus moved between two rows — repaint just those two
+ * (channel list shows ROW_COUNT=8 fully; no scrolling). */
+static void render_focus_change(uint8_t old_row, uint8_t new_row)
+{
+    if (old_row < ROW_COUNT) render_row(old_row);
+    if (new_row < ROW_COUNT && new_row != old_row) render_row(new_row);
 }
 
 static void create(lv_obj_t *panel)
@@ -172,10 +183,18 @@ static void apply(const key_event_t *ev)
     if (!ev->pressed) return;
     switch (ev->keycode) {
         case MOKYA_KEY_UP:
-            if (s.cursor > 0u) { s.cursor--; render(); }
+            if (s.cursor > 0u) {
+                uint8_t prev = s.cursor;
+                s.cursor--;
+                render_focus_change(prev, s.cursor);
+            }
             break;
         case MOKYA_KEY_DOWN:
-            if (s.cursor + 1u < ROW_COUNT) { s.cursor++; render(); }
+            if (s.cursor + 1u < ROW_COUNT) {
+                uint8_t prev = s.cursor;
+                s.cursor++;
+                render_focus_change(prev, s.cursor);
+            }
             break;
         case MOKYA_KEY_OK: {
             /* Empty slot → channel_add_view (B-3); occupied → channel_edit_view

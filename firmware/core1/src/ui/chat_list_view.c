@@ -104,6 +104,30 @@ static void format_row(char *buf, size_t cap,
              focused ? ">" : " ", who, preview, unread);
 }
 
+static void render_row(int i, uint32_t n)
+{
+    char buf[96];
+    if (i < (int)n) {
+        dm_peer_summary_t p;
+        if (dm_store_peer_at((uint32_t)i, &p)) {
+            format_row(buf, sizeof(buf), i == s.cur_row, &p);
+            lv_label_set_text(s.rows[i], buf);
+            lv_obj_set_style_text_color(s.rows[i],
+                i == s.cur_row
+                    ? ui_color(UI_COLOR_ACCENT_FOCUS)
+                    : ui_color(UI_COLOR_TEXT_PRIMARY), 0);
+        } else {
+            lv_label_set_text(s.rows[i], "");
+        }
+    } else if (i == 0) {
+        lv_label_set_text(s.rows[i], "  (no DMs yet)");
+        lv_obj_set_style_text_color(s.rows[i],
+            ui_color(UI_COLOR_TEXT_SECONDARY), 0);
+    } else {
+        lv_label_set_text(s.rows[i], "");
+    }
+}
+
 static void rebuild_rows(void)
 {
     uint32_t n = dm_store_peer_count();
@@ -115,28 +139,17 @@ static void rebuild_rows(void)
              (unsigned long)n, (unsigned long)total);
     lv_label_set_text(s.header, hdr);
 
-    char buf[96];
-    for (int i = 0; i < MAX_VISIBLE; ++i) {
-        if (i < (int)n) {
-            dm_peer_summary_t p;
-            if (dm_store_peer_at((uint32_t)i, &p)) {
-                format_row(buf, sizeof(buf), i == s.cur_row, &p);
-                lv_label_set_text(s.rows[i], buf);
-                lv_obj_set_style_text_color(s.rows[i],
-                    i == s.cur_row
-                        ? ui_color(UI_COLOR_ACCENT_FOCUS)
-                        : ui_color(UI_COLOR_TEXT_PRIMARY), 0);
-            } else {
-                lv_label_set_text(s.rows[i], "");
-            }
-        } else if (i == 0) {
-            lv_label_set_text(s.rows[i], "  (no DMs yet)");
-            lv_obj_set_style_text_color(s.rows[i],
-                ui_color(UI_COLOR_TEXT_SECONDARY), 0);
-        } else {
-            lv_label_set_text(s.rows[i], "");
-        }
-    }
+    for (int i = 0; i < MAX_VISIBLE; ++i) render_row(i, n);
+}
+
+/* F-5: focus moved between two rows — repaint just those two
+ * (chat list shows up to MAX_VISIBLE peers all visible at once). */
+static void render_focus_change(int old_row, int new_row)
+{
+    uint32_t n = dm_store_peer_count();
+    if (old_row >= 0 && old_row < MAX_VISIBLE) render_row(old_row, n);
+    if (new_row >= 0 && new_row < MAX_VISIBLE && new_row != old_row)
+        render_row(new_row, n);
 }
 
 /* ── Lifecycle ───────────────────────────────────────────────────────── */
@@ -176,11 +189,17 @@ static void apply(const key_event_t *ev)
     uint32_t n = dm_store_peer_count();
     switch (ev->keycode) {
         case MOKYA_KEY_UP:
-            if (s.cur_row > 0) { s.cur_row--; rebuild_rows(); }
+            if (s.cur_row > 0) {
+                int prev = s.cur_row;
+                s.cur_row--;
+                render_focus_change(prev, s.cur_row);
+            }
             break;
         case MOKYA_KEY_DOWN:
             if (s.cur_row + 1 < n && s.cur_row + 1 < MAX_VISIBLE) {
-                s.cur_row++; rebuild_rows();
+                int prev = s.cur_row;
+                s.cur_row++;
+                render_focus_change(prev, s.cur_row);
             }
             break;
         case MOKYA_KEY_OK: {

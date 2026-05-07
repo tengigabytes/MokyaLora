@@ -76,22 +76,34 @@ static lv_obj_t *make_row(lv_obj_t *parent, int y)
     return l;
 }
 
+static void render_row(int i)
+{
+    char buf[64];
+    snprintf(buf, sizeof(buf), "%s %s",
+             i == s.cur_row ? ">" : " ",
+             s_entries[i].label);
+    lv_label_set_text(s.rows[i], buf);
+    bool placeholder = (s_entries[i].target == VIEW_ID_COUNT);
+    lv_obj_set_style_text_color(s.rows[i],
+        i == s.cur_row && !placeholder
+            ? ui_color(UI_COLOR_ACCENT_FOCUS)
+            : (placeholder
+                ? ui_color(UI_COLOR_TEXT_SECONDARY)
+                : ui_color(UI_COLOR_TEXT_PRIMARY)), 0);
+}
+
 static void rebuild_rows(void)
 {
-    for (int i = 0; i < MAX_ENTRIES; ++i) {
-        char buf[64];
-        snprintf(buf, sizeof(buf), "%s %s",
-                 i == s.cur_row ? ">" : " ",
-                 s_entries[i].label);
-        lv_label_set_text(s.rows[i], buf);
-        bool placeholder = (s_entries[i].target == VIEW_ID_COUNT);
-        lv_obj_set_style_text_color(s.rows[i],
-            i == s.cur_row && !placeholder
-                ? ui_color(UI_COLOR_ACCENT_FOCUS)
-                : (placeholder
-                    ? ui_color(UI_COLOR_TEXT_SECONDARY)
-                    : ui_color(UI_COLOR_TEXT_PRIMARY)), 0);
-    }
+    for (int i = 0; i < MAX_ENTRIES; ++i) render_row(i);
+}
+
+/* F-5: focus moved between two rows — repaint just those two
+ * (no scrolling needed since MAX_ENTRIES rows all fit on the panel). */
+static void render_focus_change(int old_row, int new_row)
+{
+    if (old_row >= 0 && old_row < MAX_ENTRIES) render_row(old_row);
+    if (new_row >= 0 && new_row < MAX_ENTRIES && new_row != old_row)
+        render_row(new_row);
 }
 
 static void create(lv_obj_t *panel)
@@ -127,11 +139,17 @@ static void apply(const key_event_t *ev)
     if (!ev->pressed) return;
     switch (ev->keycode) {
         case MOKYA_KEY_UP:
-            if (s.cur_row > 0) { s.cur_row--; rebuild_rows(); }
+            if (s.cur_row > 0) {
+                int prev = s.cur_row;
+                s.cur_row--;
+                render_focus_change(prev, s.cur_row);
+            }
             break;
         case MOKYA_KEY_DOWN:
             if (s.cur_row + 1 < MAX_ENTRIES) {
-                s.cur_row++; rebuild_rows();
+                int prev = s.cur_row;
+                s.cur_row++;
+                render_focus_change(prev, s.cur_row);
             }
             break;
         case MOKYA_KEY_OK:

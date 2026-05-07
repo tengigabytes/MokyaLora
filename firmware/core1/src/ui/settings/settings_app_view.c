@@ -93,6 +93,34 @@ static void show_browse_widgets(bool visible)
     }
 }
 
+/* Render a single visible row (or clear past-end). Used by the F-4
+ * fast path and the full render_browse() path. */
+static void render_browse_row(uint16_t i, uint16_t n)
+{
+    uint16_t child_idx = (uint16_t)(s.scroll_top + i);
+    if (child_idx >= n) {
+        lv_label_set_text(s.rows[i], "");
+        return;
+    }
+    settings_tree_node_t *child = settings_tree_child_at(s.cursor, child_idx);
+    const char *lbl = settings_tree_node_label(child);
+    bool focused = (child_idx == s.sel_row);
+
+    char buf[80];
+    if (settings_tree_node_kind(child) == ST_NODE_GROUP) {
+        uint16_t sub = settings_tree_child_count(child);
+        snprintf(buf, sizeof(buf), "%s %s (%u)",
+                 focused ? ">" : " ", lbl, (unsigned)sub);
+    } else {
+        snprintf(buf, sizeof(buf), "%s %s",
+                 focused ? ">" : " ", lbl);
+    }
+    lv_label_set_text(s.rows[i], buf);
+    lv_obj_set_style_text_color(s.rows[i],
+        focused ? ui_color(UI_COLOR_ACCENT_FOCUS)
+                : ui_color(UI_COLOR_TEXT_PRIMARY), 0);
+}
+
 static void render_browse(void)
 {
     if (s.cursor == NULL) return;
@@ -115,30 +143,24 @@ static void render_browse(void)
         s.scroll_top = (n > MAX_VISIBLE) ? (uint16_t)(n - MAX_VISIBLE) : 0;
     }
 
-    char buf[80];
     for (uint16_t i = 0; i < MAX_VISIBLE; ++i) {
-        uint16_t child_idx = (uint16_t)(s.scroll_top + i);
-        if (child_idx >= n) {
-            lv_label_set_text(s.rows[i], "");
-            continue;
-        }
-        settings_tree_node_t *child = settings_tree_child_at(s.cursor, child_idx);
-        const char *lbl = settings_tree_node_label(child);
-        bool focused = (child_idx == s.sel_row);
-
-        if (settings_tree_node_kind(child) == ST_NODE_GROUP) {
-            uint16_t sub = settings_tree_child_count(child);
-            snprintf(buf, sizeof(buf), "%s %s (%u)",
-                     focused ? ">" : " ", lbl, (unsigned)sub);
-        } else {
-            snprintf(buf, sizeof(buf), "%s %s",
-                     focused ? ">" : " ", lbl);
-        }
-        lv_label_set_text(s.rows[i], buf);
-        lv_obj_set_style_text_color(s.rows[i],
-            focused ? ui_color(UI_COLOR_ACCENT_FOCUS)
-                    : ui_color(UI_COLOR_TEXT_PRIMARY), 0);
+        render_browse_row(i, n);
     }
+}
+
+/* F-4 fast path: cursor moved within the visible window — repaint
+ * just the two rows whose focus state flipped. The caller has already
+ * updated s.sel_row; old_sel is the previous value. Only valid when
+ * s.scroll_top did NOT change. */
+static void render_browse_focus_change(uint16_t old_sel, uint16_t new_sel)
+{
+    uint16_t n = settings_tree_child_count(s.cursor);
+    uint16_t old_idx = (old_sel >= s.scroll_top)
+                       ? (uint16_t)(old_sel - s.scroll_top) : MAX_VISIBLE;
+    uint16_t new_idx = (new_sel >= s.scroll_top)
+                       ? (uint16_t)(new_sel - s.scroll_top) : MAX_VISIBLE;
+    if (old_idx < MAX_VISIBLE) render_browse_row(old_idx, n);
+    if (new_idx < MAX_VISIBLE && new_idx != old_idx) render_browse_row(new_idx, n);
 }
 
 /* ── BROWSE → EDIT_TOGGLE transition ────────────────────────────────── */
@@ -461,10 +483,21 @@ static void apply(const key_event_t *ev)
 
     switch (ev->keycode) {
         case MOKYA_KEY_UP:
-            if (n > 0 && s.sel_row > 0) { s.sel_row--; render_browse(); }
+            if (n > 0 && s.sel_row > 0) {
+                uint16_t prev = s.sel_row;
+                s.sel_row--;
+                /* Fast path when no scroll boundary crossing. */
+                if (s.sel_row < s.scroll_top) render_browse();
+                else render_browse_focus_change(prev, s.sel_row);
+            }
             break;
         case MOKYA_KEY_DOWN:
-            if (n > 0 && s.sel_row + 1 < n) { s.sel_row++; render_browse(); }
+            if (n > 0 && s.sel_row + 1 < n) {
+                uint16_t prev = s.sel_row;
+                s.sel_row++;
+                if (s.sel_row >= s.scroll_top + MAX_VISIBLE) render_browse();
+                else render_browse_focus_change(prev, s.sel_row);
+            }
             break;
         case MOKYA_KEY_OK:
             browse_open_child();
