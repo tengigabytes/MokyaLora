@@ -53,6 +53,7 @@ Test results: `docs/test-reports/2026-05-validation-report.md`.
 | L-8 | GNSS real NMEA → IpcGpsBuf (M3.5 Phase 2) | Location reporting from Teseo | 3h |
 | L-9 | BATFET ship-mode out-of-box procedure | Manufacturing doc | 1h |
 | L-10 | Watchdog postmortem 256 B buffer formal test | Current size appears sufficient | 1h |
+| ~~W-1~~ | ~~Per-task watchdog coverage (Core 1 sub-task hangs)~~ | ✅ 2026-05-07 — `wd_task` now watches `s_watched[]` of 5 heartbeats (c0 + bridge + lvgl + ime + kpscan); each frozen task captures cause=WD_SILENT with `task_name` set. Regression: `scripts/test_l1_watchdog_chain_per_task.py` 28/28 PASS. Closes gap in `docs/design-notes/watchdog-coverage-gap.md`. | — |
 | C-1 | UI charter — document BACK semantic (returns to BOOT_HOME, not launcher) | Surfaced 2026-05-07 by `test_rtt_uxnav.py`. Currently undocumented in `docs/ui/00-design-charter.md` Global rules. | 0.5h |
 | C-2 | UI doc sync — UX coverage gaps | `docs/ui/10-status-bar.md` TX/RX still stubbed; `docs/ui/20-launcher-home.md` env-sensor (LPS22HH IPC) still pending; `docs/ui/01-page-architecture.md` notification + wall-clock pages already implemented but not yet recorded | 2h |
 | C-3 | Extend RTT UX coverage to IME composition + DM reply round-trip | Build on `test_rtt_uxnav.py`. Currently covers 6 view transitions; add IME compose → commit text → send DM via Messages → peer ACK on the same harness | 2h |
@@ -75,12 +76,13 @@ Test results: `docs/test-reports/2026-05-validation-report.md`.
 
 ## 4-hour stability soak (Session 5)
 
-Run `scripts/soak_long.py` (to be written) for 4 hours with:
-- RTT key-inject: ~5 keys/s mixed Chinese/Latin input
-- Every 30 min: forced LRU save, verify no new failures
-- Metrics: heap_free drift, WD kick count, g_c1_storage_blocks_used, bq25622 vsys/vbat
+✅ **Done 2026-05-08** — `scripts/test_l1_soak_mixed.py --hours 4` PASS:
+- duration 4h 0m 3s; heap drift -88 B (one-shot settle, locked thereafter)
+- format_count=0, st_failures=0, postmortem c0/c1 magic=0
+- 13758 keys 0 err / 465 DMs 0 err / 95 LRU saves / 462 DM persist saves
+- vibration disabled in build for overnight quiet, reverted post-soak (DM/SOS → VIBRATE again, NOTIF_SETTINGS_VERSION 0x02)
 
-Pass criteria: heap_free decline < 500 B over 4 h, WD silent count = 0, failures counters unchanged.
+Pass criteria all met. Production stability baseline established.
 
 ---
 
