@@ -32,12 +32,16 @@
 #define WHO_AM_I_VALUE        0x70u
 
 /* CTRL1 (§9.14 Table 50-52): [6:4]=OP_MODE_XL, [3:0]=ODR_XL.
- *   OP_MODE_XL=000 (high-performance), ODR_XL=0100 (30 Hz) → 0x04 */
+ *   OP_MODE_XL=000 (high-performance), ODR_XL=0100 (30 Hz) → 0x04
+ *   Power-down: ODR_XL=0000 → 0x00. */
 #define CTRL1_PRODUCTION      0x04u
+#define CTRL1_POWERDOWN       0x00u
 
 /* CTRL2 (§9.15 Table 53-55): [6:4]=OP_MODE_G, [3:0]=ODR_G.
- *   OP_MODE_G=000 (high-performance), ODR_G=0100 (30 Hz) → 0x04 */
+ *   OP_MODE_G=000 (high-performance), ODR_G=0100 (30 Hz) → 0x04
+ *   Power-down: ODR_G=0000 → 0x00. */
 #define CTRL2_PRODUCTION      0x04u
+#define CTRL2_POWERDOWN       0x00u
 
 /* CTRL3 (§9.16 Table 56): [7]=BOOT, [6]=BDU, [2]=IF_INC, [0]=SW_RESET.
  *   BDU=1, IF_INC=1 → 0x44 (also the post-reset default per Table 24). */
@@ -210,6 +214,23 @@ bool lsm6dsv16x_poll(void)
     s_state.i2c_fail_count = 0;
     s_state.online = true;
     return true;
+}
+
+bool lsm6dsv16x_set_active(bool active)
+{
+    if (!s_state.online) return false;
+
+    i2c_inst_t *bus = i2c_bus_acquire(MOKYA_I2C_SENSOR, portMAX_DELAY);
+    if (bus == NULL) return false;
+
+    uint8_t c1 = active ? CTRL1_PRODUCTION : CTRL1_POWERDOWN;
+    uint8_t c2 = active ? CTRL2_PRODUCTION : CTRL2_POWERDOWN;
+    int r1 = reg_write_u8(bus, REG_CTRL1, c1);
+    int r2 = reg_write_u8(bus, REG_CTRL2, c2);
+
+    i2c_bus_release(MOKYA_I2C_SENSOR);
+
+    return r1 >= 0 && r2 >= 0;
 }
 
 const lsm6dsv16x_state_t *lsm6dsv16x_get_state(void)

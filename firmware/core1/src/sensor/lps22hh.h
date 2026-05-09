@@ -43,6 +43,12 @@ bool                      lps22hh_init(void);
  * state snapshot. Returns true if a valid sample was captured. */
 bool                      lps22hh_poll(void);
 
+/* Toggle ODR between 1 Hz (active=true) and Power-Down (active=false).
+ * §9.6: configuration registers are preserved across PD; only ODR is
+ * cleared. CTRL_REG2 (LOW_NOISE_EN, IF_ADD_INC) stays at production.
+ * Idd: 1 Hz LOW_NOISE ~12 µA → PD ~0.9 µA (Table 4 / Table 20). */
+bool                      lps22hh_set_active(bool active);
+
 /* Stable pointer to the latest snapshot. Fields are updated without
  * locking — individual field tears are tolerated (UI / SWD observers). */
 const lps22hh_state_t    *lps22hh_get_state(void);

@@ -34,6 +34,8 @@
  *   ODR=001 (1 Hz), EN_LPFP=1, LPFP_CFG=0 (ODR/9), BDU=1, SIM=0
  *   → 0b0_001_1_0_1_0 = 0x1A */
 #define CTRL_REG1_PRODUCTION  0x1Au
+/* Power-down: ODR=000 (§9.6), keep BDU/LPF bits so no other config drift. */
+#define CTRL_REG1_POWERDOWN   0x0Au
 
 /* CTRL_REG2 layout (§9.7): [7]=BOOT, [6]=INT_H_L, [5]=PP_OD, [4]=IF_ADD_INC,
  *                         [3]=0,    [2]=SWRESET,  [1]=LOW_NOISE_EN, [0]=ONE_SHOT
@@ -183,6 +185,21 @@ bool lps22hh_poll(void)
     s_state.i2c_fail_count = 0;
     s_state.online = true;
     return true;
+}
+
+bool lps22hh_set_active(bool active)
+{
+    if (!s_state.online) return false;
+
+    i2c_inst_t *bus = i2c_bus_acquire(MOKYA_I2C_SENSOR, portMAX_DELAY);
+    if (bus == NULL) return false;
+
+    uint8_t v = active ? CTRL_REG1_PRODUCTION : CTRL_REG1_POWERDOWN;
+    int r = reg_write_u8(bus, REG_CTRL_REG1, v);
+
+    i2c_bus_release(MOKYA_I2C_SENSOR);
+
+    return r >= 0;
 }
 
 const lps22hh_state_t *lps22hh_get_state(void)

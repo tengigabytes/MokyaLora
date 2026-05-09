@@ -136,7 +136,15 @@ GPIO assignments: see `docs/design-notes/mcu-gpio-allocation.md`.
 
 ---
 
-## 6. Audio
+## 6. Audio (Rev A only — deprecated)
+
+> **Status (2026-05-07):** Audio subsystem is **not implemented in firmware**.
+> The Rev A board carries the IM69D130 mic, NAU8315 amp, and SMT speaker
+> footprints, but no Core 1 driver, no Core 0 wiring, no IPC route exists.
+> Per `system-requirements.md` §3, audio is **removed from Rev B onwards**.
+> The schematic / BOM details below are retained for Rev A board archaeology
+> only.  Dead code cleanup (TODO L-6) tracks removing the audio GPIO defines
+> from the board header.
 
 ### 6.1 Components
 
@@ -158,7 +166,7 @@ GPIO assignments: see `docs/design-notes/mcu-gpio-allocation.md`.
 
 GPIO assignments: see `docs/design-notes/mcu-gpio-allocation.md`.
 
-**Design constraints:**
+**Design constraints (Rev A only):**
 - IM69D130 is a bottom-port microphone: PCB must have an acoustic opening aligned to the mic inlet; enclosure must seal the acoustic cavity with a rubber gasket.
 - NAU8315 software must limit output to −3 dB to protect the speaker from over-drive.
 

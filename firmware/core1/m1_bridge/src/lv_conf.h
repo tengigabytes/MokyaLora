@@ -828,7 +828,7 @@
 #define LV_USE_RLE 0
 
 /*QR code library*/
-#define LV_USE_QRCODE 0
+#define LV_USE_QRCODE 1   /* B-4 channel-share view (Phase 5b) */
 
 /*Barcode code library*/
 #define LV_USE_BARCODE 0
@@ -894,7 +894,7 @@
 
     /*1: Show CPU usage and FPS count
      * Requires `LV_USE_SYSMON = 1`*/
-    #define LV_USE_PERF_MONITOR 1   /* show FPS overlay during benchmark */
+    #define LV_USE_PERF_MONITOR 0   /* default FPS overlay disabled */
     #if LV_USE_PERF_MONITOR
         #define LV_USE_PERF_MONITOR_POS LV_ALIGN_BOTTOM_RIGHT
 

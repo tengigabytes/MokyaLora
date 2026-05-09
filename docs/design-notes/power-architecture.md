@@ -226,7 +226,19 @@ Must verify selected NAND part has a true low-power standby. Budget 10–50 µA 
 
 ### 8.3 Dormant Current Estimate Summary
 
-#### DORMANT with LoRa wake (SX1262 sleep warm-start, DIO1 wake)
+> **PARTIALLY SUPERSEDED 2026-05-06 (dir-A pivot).** The "DORMANT with
+> LoRa wake" scenario below assumed SX1262 in warm-sleep with DIO1
+> wake.  Bench testing showed peer DMs sent during the SLEEP window
+> were lost (radio in sleep can't decode RF or fire DIO1), so the
+> 0x8D handler was pivoted to **direction A** in commit `434872d`:
+> SX1262 stays in continuous RX during the WFI window, MCU savings
+> only.  The "0.6 µA SX1262 Sleep" row is no longer the active path;
+> it is retained as a **Rev B target** for `Phase C-2 RX_DUTY_CYCLE`
+> (TODO_NEXT M-9b), which would partially restore radio savings while
+> keeping DM wake.  See `dormant-entry-design.md` §17 for the as-built
+> trade-off table.
+
+#### DORMANT with LoRa wake (SX1262 sleep warm-start, DIO1 wake) — superseded by dir-A; Rev B target
 
 3.3 V rail must stay ON for SX1262 VBAT.
 
@@ -294,3 +306,38 @@ Battery: Nokia BL-4C, 890 mAh (nominal).
 > **Key constraint:** SX1262 VBAT on 3.3 V rail means the LDO must stay on whenever LoRa is needed (STANDBY + LoRa-wake DORMANT). The dominant STANDBY terms are SX1262 duty-cycle Rx (~90 µA avg) and Teseo VCC residual (unknown — **must measure in Step 26**). In DORMANT, battery self-discharge (~25–37 µA) rivals or exceeds system load as the limiting factor.
 
 > **Rev B optimization path:** Add load switch (TPS22919) between TPS7A2033 output and non-LoRa 3.3 V loads (Teseo, LCD, sensors). SX1262 VBAT stays powered directly from LDO. This allows STANDBY current to approach **~115 µA** (LDO Iq + SX1262 duty-cycle + MCU dormant) without the Teseo/LCD parasitic draw.
+
+### 8.6 IDLE State (screen off, MCU + LoRa active) — Rev A measured
+
+| Step | Cumulative IDLE current | Δ | Mechanism |
+|---|---|---|---|
+| ACTIVE baseline | 107.5 mA | — | All subsystems running |
+| LCD SLPIN + LVGL pause | 54.98 mA | −53 mA | `4e1ede1` |
+| `$PSTMGPSSUSPEND` (engine park, RF still on) | 50.69 mA | −4 mA | `f685f83` |
+| Skip 10 Hz sensor poll | 45.88 mA | −5 mA | `2002dc9` |
+| **+ IMU/Mag/Baro chip Power-Down** | **~44.3 mA** | **−1.6 mA** | **this commit** |
+| ~~`$PSTMLOWPOWERONOFF` Mode 3 Standby Periodic~~ | ~~25.5 mA~~ | ~~−20 mA~~ | **single-cycle zombie, H-14** |
+| ~~`$PSTMLOWPOWERONOFF` Mode 1 Active Periodic fp=300~~ | ~~33 mA~~ | ~~−11 mA~~ | **engine dies after 3-4 cycles, H-14** |
+| ~~`$PSTMLOWPOWERONOFF` Cyclic dutyPeriod=3~~ | ~~48 mA~~ | ~~+4 mA worse~~ | indoor EHPE-suspend → no benefit |
+
+**Production IDLE target on Rev A: ~44 mA** ($PSTMGPSSUSPEND + screen off + sensor PD). All three `$PSTMLOWPOWERONOFF` modes (Standby Periodic, Active Periodic, Cyclic) tried and rejected — see H-14 for details. The lower targets require Rev B routing of Teseo pin 5 (WAKEUP) or pin 9 (nReset) to a host GPIO.
+
+The 25.5 mA figure achieved via `$PSTMLOWPOWERONOFF` Standby Periodic Mode 3 puts
+the Teseo into HW Standby (UM2229 §9.2.1), which power-gates the GNSS ARM core
++ I2C slave. The supported wake mechanisms are WAKEUP pin (LIV3FL pin 5),
+nReset (pin 9), or VCC cycle — **none routed to the RP2350 on Rev A** (only
+SDA/SCL on pin 16/17). Once the chip is in HW Standby, every wake-side NMEA
+write NACKs and the engine cannot be re-armed without a power cycle. Bench
+trace `f6ec4fd` and project memory `project_teseo_lp_first_entry_quirk.md`
+captured the symptom; the present session diagnosed the root cause via SWD-
+read of `g_power_state_last_lp_exit_ok = 0` plus RTT capture of `tx_fail` on
+`PSTMSTANDBYENABLE,0` / `PSTMLOWPOWERONOFF,0,1` / `PSTMGPSRESTART` /
+`PSTMSETPAR`.
+
+The `g_power_state_use_lp_standby` SWD flag stays in the firmware (default 0,
+never enable in production) so Rev B re-validation can flip it without
+reflashing once a wake pin is routed.
+
+**Rev B requirement:** route LIV3FL pin 5 (WAKEUP) or pin 9 (nReset) to a
+free RP2350 GPIO so HW Standby has a valid host-driven wake path. This
+unlocks the additional ~20 mA savings.

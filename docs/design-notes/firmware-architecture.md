@@ -95,8 +95,9 @@ link time; no run-time allocator ever crosses the boundary.
 │                                                                         │
 │  APS6404L QSPI PSRAM (8 MB)  — XIP via QMI, Core 1 only                 │
 │  ┌─────────────────────────────────────────────────────────────────┐    │
-│  │  0x11000000 │ MIE dictionary      │ 4 MB │ DAT + values (XIP)   │    │
-│  │  0x11400000 │ Application heap    │ 4 MB │ msg history, node $  │    │
+│  │  0x11000000 │ MIE v4 dict blob    │ 5 MB │ DAT + values (XIP)   │    │
+│  │  0x11500000 │ Slack / future heap │ 2 MB │ unallocated reserve  │    │
+│  │  0x11700000 │ .psram_bss carve    │ 1 MB │ Core 1 BSS-style ofld│    │
 │  └─────────────────────────────────────────────────────────────────┘    │
 └─────────────────────────────────────────────────────────────────────────┘
 ```
@@ -141,13 +142,13 @@ Verified by reading both linker scripts and by SWD inspection of both cores' SPs
            │   .heap (protobuf, NodeDB, router)  122 KB         │
 0x2002C000 ├────────────────────────────────────────────────────┤
            │  Core 1 — FreeRTOS + LVGL + MIE (Apache-2.0) 312KB │
-           │   LCD framebuffer 240×320×16bpp     150 KB         │
-           │   LVGL heap + widgets                48 KB         │
-           │   FreeRTOS Heap4 (task stacks+TCB)   32 KB         │
-           │   FreeRTOS kernel .bss                8 KB         │
-           │   HAL + MIE + App state              28 KB         │
-           │   Main stack (__StackBottom..Top)     8 KB         │
-           │   Reserve / margin                   38 KB         │
+           │   .framebuffer 240×320×16bpp        150 KB         │
+           │   LVGL heap (LV_MEM_SIZE)            56 KB         │
+           │   FreeRTOS Heap4 (task stacks+TCB)   56 KB         │
+           │   .data + driver/kernel state        ~35 KB        │
+           │   MIE / IME runtime state            ~10 KB        │
+           │   .heap (de facto MSP, guarded ≥2K)  ~9 KB         │
+           │   Reserve in .bss                     ~0 (PSRAM)   │
 0x2007A000 ├────────────────────────────────────────────────────┤
            │  Shared IPC (NOLOAD, MIT)                     24KB │
            │   Handshake (16 B)                                 │
@@ -175,26 +176,39 @@ Meshtastic's peak heap usage (200 nodes, full NodeDB + pending-packet queue + AE
 sits around 100 KB; 122 KB gives ~20% headroom. The Arduino-Pico **task stack** (8 KB
 cooperative `OSThread` stack) lives in `SCRATCH_X`, not in this 176 KB region.
 
-#### Core 1 SRAM breakdown (312 KB)
+#### Core 1 SRAM breakdown (312 KB, measured 2026-04-27)
 
-| Segment              | Size    | Contents                                                     |
-|----------------------|---------|--------------------------------------------------------------|
-| Framebuffer          | 150 KB  | `uint16_t fb[240*320]` — LVGL direct-mode primary buffer     |
-| LVGL internal heap   | 48 KB   | `lv_mem` pool — widgets, styles, image cache                 |
-| FreeRTOS Heap4       | 32 KB   | `ucHeap[]` — all task stacks + TCBs + queues (see §4.2)      |
-| FreeRTOS kernel .bss | 8 KB    | task/timer list heads, scheduler state, critical nesting     |
-| HAL / driver state   | 12 KB   | I2C buffers, keypad scan buf, GPS NMEA parser                |
-| MIE runtime state    | 10 KB   | IME FSM, candidate ring, current syllable parser             |
-| App state            | 6 KB    | Message list cursors, LVGL obj pointers, power FSM           |
-| Main stack           | 8 KB    | `__StackBottom..__StackTop` — `main()` + ISR entry           |
-| Reserve / margin     | 38 KB   | unallocated; absorbs LVGL peak + message cache growth        |
+| Segment                  | Size      | Contents                                                              |
+|--------------------------|-----------|-----------------------------------------------------------------------|
+| `.framebuffer`           | 150 KB    | `s_framebuffer[240*320]` RGB565 — LVGL DIRECT mode primary buffer     |
+| `.bss` LVGL internal heap| 56 KB     | `work_mem_int.0` — `LV_MEM_SIZE` pool. Lazy create + LRU cache (active + 3 cached) since 2026-04-27 — pool usage no longer scales with total view count. **A/B measured** (`scripts/measure_view_pool.py`): boot peak 47.5 KB → 26.7 KB; saturated peak 48.4 KB → 45.6 KB. Free at saturation 3.6 KB → 6.4 KB. See `core1-memory-budget.md` §4.1. |
+| `.bss` FreeRTOS Heap4    | 56 KB     | `ucHeap[]` — task stacks + TCBs + queues. Bumped 48 → 56 KB on 2026-04-27 (heap free 7.3 → 15.5 KB / 27 %) |
+| `.bss` MIE / IME runtime | ~10 KB    | `g_ime_storage` (ImeLogic placement-new), TrieSearchers, char buffers |
+| `.bss` driver / kernel state | ~22 KB | I2C, keypad PIO, GPS NMEA, FreeRTOS list heads, TinyUSB CDC, drivers  |
+| `.data`                  | 12.5 KB   | Initialised globals (vtables, time-critical functions in RAM)         |
+| `.heap` (de facto MSP)   | ~17 KB    | Region between `__end__` and `__StackTop`; main stack + ISR frames    |
+| Reserve / margin         | ~ 0 KB    | None — `.bss` packs to within 12 B of MSP guard threshold             |
 
-Task stacks are **not** a separate segment — under `heap_4` every `xTaskCreate()` call
-allocates its stack out of `ucHeap`. Summing the per-task stacks in §4.2 plus ~2 KB of
-idle/timer task overhead plus TCBs + queues yields ~28 KB live in Heap4, leaving 4 KB
-headroom inside the 32 KB pool for burst queue growth.
+Notes:
 
-Target margin ≥ 10 % of 312 KB (31 KB); current 38 KB margin is **12.2 %**.
+- **PSRAM `.psram_bss` (offload region)** — 15 KB of bursty / snapshot
+  buffers (`run_search tmp`, `lru_tmp`, `s_text_buf`, `s_combined`,
+  `s_cand_buf`, `s_last_cell_text`) live at `0x11000000` (APS6404L 8 MB
+  via QMI M1) instead of SRAM. PSRAM is `WRITE-BACK` cached — anything
+  inspected over SWD MUST stay in `.bss`. See
+  `docs/design-notes/core1-memory-budget.md` §1.1.
+- **Main stack guard** — `memmap_core1_bridge.ld` has
+  `ASSERT(__StackTop - __end__ >= 0x800)`; build fails if `.bss` outgrows
+  the available MSP region. Runtime watermark in `g_msp_peak_used`
+  (peak measured = 488 B / ~17 KB available).
+- Task stacks are **not** a separate segment — `xTaskCreate()` allocates
+  out of `ucHeap`. ~41 KB of the 48 KB heap is live; ~7 KB free at
+  steady state (`g_core1_boot_heap_free`).
+- LVGL pool sits at **93 % utilisation** (47.5 KB / 50.8 KB usable from
+  the 56 KB `LV_MEM_SIZE`); not over-provisioned, no room to trim.
+
+Target margin ≥ 10 % of 312 KB (31 KB) — **not currently met in `.bss`**;
+the 256 KB PSRAM_BSS carve-out is the de facto growth pool.
 
 #### Shared IPC region (24 KB) — see §5
 
@@ -590,16 +604,16 @@ Enumerated in `firmware/shared/ipc/ipc_protocol.h`. **Direction** indicates the 
 
 | ID     | Name                   | Dir   | Ring  | Purpose                                    |
 |--------|------------------------|-------|-------|--------------------------------------------|
-| `0x01` | `IPC_MSG_RX_TEXT`      | C0→C1 | DATA  | Incoming text message received             |
-| `0x02` | `IPC_MSG_NODE_UPDATE`  | C0→C1 | DATA  | Node list entry added/updated              |
+| `0x01` | *(reserved)*           | —     | —     | Was `IPC_MSG_RX_TEXT`, retired M5E.3       |
+| `0x02` | *(reserved)*           | —     | —     | Was `IPC_MSG_NODE_UPDATE`, retired M5E.3   |
 | `0x03` | `IPC_MSG_DEVICE_STATUS`| C0→C1 | DATA  | Periodic status (batt, GPS, RSSI, uptime)  |
-| `0x04` | `IPC_MSG_TX_ACK`       | C0→C1 | DATA  | Tx ACK (sending/delivered/failed)          |
+| `0x04` | *(reserved)*           | —     | —     | Was `IPC_MSG_TX_ACK`, retired M5E.3        |
 | `0x05` | `IPC_MSG_CHANNEL_UPDATE`| C0→C1| DATA  | Channel config changed                     |
-| `0x06` | `IPC_MSG_SERIAL_BYTES` | C0→C1 | DATA  | Raw CLI bytes (M1 byte bridge)             |
+| `0x06` | `IPC_MSG_SERIAL_BYTES` | C0→C1 | DATA  | Raw CLI bytes (M1 byte bridge / cascade)   |
 | `0x07` | `IPC_MSG_CONFIG_VALUE` | C0→C1 | DATA  | Config get reply / unsolicited push        |
 | `0x08` | `IPC_MSG_CONFIG_RESULT`| C0→C1 | DATA  | Config set/commit OK/err                   |
 | `0x09` | `IPC_MSG_REBOOT_NOTIFY`| C0→C1 | DATA  | Core 0 about to reboot — detach USB        |
-| `0x81` | `IPC_CMD_SEND_TEXT`    | C1→C0 | CMD   | Send text message                          |
+| `0x81` | *(reserved)*           | —     | —     | Was `IPC_CMD_SEND_TEXT`, retired M5E.3     |
 | `0x82` | `IPC_CMD_SET_CHANNEL`  | C1→C0 | CMD   | Set active channel                         |
 | `0x83` | `IPC_CMD_SET_TX_POWER` | C1→C0 | CMD   | LoRa TX power (dBm)                        |
 | `0x84` | `IPC_CMD_REQUEST_STATUS`| C1→C0| CMD   | Immediate DEVICE_STATUS push               |
@@ -607,12 +621,77 @@ Enumerated in `firmware/shared/ipc/ipc_protocol.h`. **Direction** indicates the 
 | `0x86` | `IPC_CMD_POWER_STATE`  | C1→C0 | CMD   | Notify power FSM transition                |
 | `0x87` | `IPC_CMD_REBOOT`       | C1→C0 | CMD   | Request reboot                             |
 | `0x88` | `IPC_CMD_FACTORY_RESET`| C1→C0 | CMD   | Wipe persistent config                     |
-| `0x89` | `IPC_CMD_GET_CONFIG`   | C1→C0 | CMD   | Request config value by key                |
-| `0x8A` | `IPC_CMD_SET_CONFIG`   | C1→C0 | CMD   | Set config value by key                    |
-| `0x8B` | `IPC_CMD_COMMIT_CONFIG`| C1→C0 | CMD   | Commit pending (save + reboot if needed)   |
+| `0x89` | `IPC_CMD_GET_CONFIG`   | C1→C0 | CMD   | Request config value by key (B2 / B3)      |
+| `0x8A` | `IPC_CMD_SET_CONFIG`   | C1→C0 | CMD   | Set config value by key (B2 / B3)          |
+| `0x8B` | `IPC_CMD_COMMIT_CONFIG`| C1→C0 | CMD   | Commit pending — soft `reloadConfig` (B2)  |
+| `0x8C` | `IPC_CMD_COMMIT_REBOOT`| C1→C0 | CMD   | Commit + graceful reboot (P2-10 path)      |
 | `0xF0` | `IPC_MSG_LOG_LINE`     | both  | LOG   | Debug log, best-effort                     |
 | `0xFE` | `IPC_MSG_PANIC`        | both  | LOG   | Cross-core panic notification (M6)         |
 | `0xFF` | `IPC_BOOT_READY`       | both  | —     | Handshake (also written to shared region)  |
+
+After M5E.3 (2026-04-28) the cascade PhoneAPI client on Core 1 reads
+RX text / NodeInfo / Routing-ACK / QueueStatus directly from the
+`IPC_MSG_SERIAL_BYTES` byte stream, so the four retired IDs (0x01,
+0x02, 0x04, 0x81) above are no longer produced by anyone — their
+numeric values are reserved (do not reassign) so the wire format
+stays stable for SWD-injected B2-era test scripts.
+
+#### IpcConfigKey namespace (B2 — B3-P4)
+
+Config keys carried by `IPC_MSG_CONFIG_VALUE` / `IPC_CMD_SET_CONFIG`
+/ `IPC_CMD_GET_CONFIG` use a 16-bit category-major namespace (`0xCCNN`,
+`CC` = category, `NN` = field). 88 keys across 15 categories as of
+B3-P4 (2026-04-28); see `firmware/shared/ipc/ipc_protocol.h` for the
+full enum and `firmware/core1/src/settings/settings_keys.c` for
+labels / range hints / per-key reboot flags. Wire envelope:
+
+```c
+typedef struct {                              /* IPC_CMD_GET_CONFIG payload (4 B) */
+    uint16_t key;            /* IpcConfigKey */
+    uint8_t  channel_index;  /* 0..7 (only meaningful for 0x06xx) */
+    uint8_t  _pad;
+} IpcPayloadGetConfig;
+
+typedef struct {                              /* IPC_MSG_CONFIG_VALUE / IPC_CMD_SET_CONFIG (8 B + var) */
+    uint16_t key;
+    uint16_t value_len;
+    uint8_t  channel_index;
+    uint8_t  _pad[3];
+    uint8_t  value[];        /* type-dependent: u8 / i8 / u32 LE / string / bytes */
+} IpcPayloadConfigValue;
+```
+
+Both headers' decoders accept legacy 2 B / 4 B B2-era payloads as
+`channel_index = 0` for backward compatibility with SWD-injected test
+fixtures.
+
+| Cat    | Group           | Keys | Phase  | Notes                                                                   |
+|--------|-----------------|-----:|--------|-------------------------------------------------------------------------|
+| `0x01` | Device          |    7 | B2/B3-P1 | Role, rebroadcast, node-info BC, double-tap, triple-click, tzdef, LED HB |
+| `0x02` | LoRa            |   13 | B2/B3-P1 | Region, modem preset, TX power, hops, BW/SF/CR, FEM LNA, ...            |
+| `0x03` | Position        |    8 | B3-P1  | GPS mode/interval, broadcast secs, smart bcast, fixed pos, flags        |
+| `0x04` | Power           |    7 | B3-P2  | Saving, shutdown, SDS/LS/min-wake, INA addr, powermon (low 32 of u64)   |
+| `0x05` | Display         |   12 | B3-P1  | Screen on, units, carousel, flip, OLED type, mode, compass, 12 h, ...   |
+| `0x06` | Channel         |    4 | B3-P2/P3 | Per-channel-index (0..7) — name, PSK, module pos-precision, muted     |
+| `0x07` | Owner           |    4 | B3-P2  | Long/short name, is_licensed, public_key (read-only)                    |
+| `0x08` | Security        |    5 | B3-P2  | public_key (RO), is_managed, serial enabled, debug log API, admin chan  |
+| `0x10` | Telemetry       |    9 | B3-P3  | Device / env / power update intervals + measurement/screen toggles      |
+| `0x11` | NeighborInfo    |    3 | B3-P3  | Enabled, update interval (≥14400 s), transmit_over_lora                 |
+| `0x12` | RangeTest       |    2 | B3-P3  | Enabled, sender                                                         |
+| `0x13` | DetectionSensor |    6 | B3-P4  | Enabled, min/state bcast, name (≤19 B), trigger type (0..5), pull-up    |
+| `0x14` | CannedMessage   |    2 | B3-P4  | UpDown1 enabled, send_bell                                              |
+| `0x15` | AmbientLighting |    5 | B3-P4  | LED state, current/red/green/blue (each u8 0..255)                      |
+| `0x16` | Paxcounter      |    2 | B3-P4  | Enabled, update interval                                                |
+
+`requiresReboot` policy mirrors Meshtastic `AdminModule`'s
+short-circuit table at the time the key was added; per-key flags live
+in `settings_keys.c` so Core 1's settings UI knows whether to send
+`IPC_CMD_COMMIT_CONFIG` (soft `service->reloadConfig(SEGMENT_*)`) or
+`IPC_CMD_COMMIT_REBOOT` (graceful reboot via P2-10 RebootNotifier).
+ModuleConfig SETs accumulate `SEGMENT_MODULECONFIG`; channel SETs
+accumulate `SEGMENT_CHANNELS`; owner SETs flip a separate
+`s_pending_owner` flag that triggers `service->reloadOwner()` at
+COMMIT.
 
 ### 5.3 Ring API
 
@@ -1152,7 +1231,7 @@ ready in the shared handshake block. Time flows downward.
 ### 9.3 Shared-IPC tail pad (SWD post-mortem / operational counters)
 
 The final 64 B of the shared region (`0x2007FFC0 – 0x2007FFFF`) lives inside
-`g_ipc_shared._tail_pad`, outside both cores' heaps and task stacks, so it survives a
+`g_ipc_shared._tail_pad_post`, outside both cores' heaps and task stacks, so it survives a
 watchdog-induced reset. It holds **operational counters** that live code keeps updated,
 plus a single permanent assert tag. It is **not** a free-for-all scratchpad — every slot
 must appear in the table below before code writes to it.
@@ -1176,12 +1255,93 @@ and the M1.1-B bring-up sentinel were released in the dev-Sblzm 2026-04-18 clean
 not reintroduce them. Before adding any new slot, `grep -rn "0x2007FF" firmware/` to
 verify the address is free and update this table in the same diff.
 
-**Watchdog-survive post-mortem ring (future).** Section 9.4 describes a planned 1-byte
-event ring dumped by the safe-mode console after a WDT-induced reset. That ring is not
-yet implemented; when it is, it will claim a documented sub-range of the free region
-above and this table will be extended.
+The 448 B above breadcrumbs (`0x2007FE00 – 0x2007FFBF`) are reserved for
+`ime_view_debug_t` (Core 1 IME state snapshot, see `firmware/core1/src/ui/ime_view.c`).
+The 256 B above that (`0x2007FD00 – 0x2007FDFF`) hosts the cross-reset postmortem
+slots — see §9.5.
 
-### 9.4 Watchdog Discipline & Safe Mode
+### 9.4 Watchdog liveness chain (implemented 2026-04-27)
+
+**Hardware:** the single RP2350 watchdog runs a 3 s timeout, kicked by Core 1's
+`wd_task` (`firmware/core1/src/power/watchdog_task.c`) at 200 ms cadence. Core 0 does
+**not** feed the watchdog directly — instead it bumps `g_ipc_shared.c0_heartbeat` from
+`vApplicationIdleHook`. Core 1's `wd_task` polls the heartbeat:
+
+- If it advanced since last tick → `watchdog_update()`, reset silent counter.
+- Else → increment silent counter; if `silent_ticks ≥ 20` (4 s) AND `wd_pause == 0`,
+  stop kicking. HW watchdog (3 s) wins → chip-wide reset.
+
+**Pause API:** `mokya_watchdog_pause()` / `mokya_watchdog_resume()` (inline atomic
+helpers in `ipc_shared_layout.h`) are nesting counters. While non-zero, `wd_task`
+keeps kicking but skips silence detection. Long blocking ops opt out:
+- `firmware/core1/src/ime/flash_safety_wrap.c` (Core 1 wraps `flash_range_*`)
+- `firmware/core0/.../flash_safety_wrap.c` (Core 0 mirror)
+- `RebootNotifier::onReboot` (Core 0 — paused before the 500 ms USB-disconnect delay)
+
+**Safe-mode boot detection** (planned, not yet implemented): `WATCHDOG.SCRATCH3` is
+incremented every cold boot from `initVariant()` for SWD-observable reboot counting.
+A boot-loop counter / safe-mode lock would live in a different scratch slot —
+`SCRATCH4..7` are off-limits (BOOTSEL recovery path, see
+`reference_qmi_wedge_swd_recovery` memory note).
+
+**SWD-observable state** (Core 1 image):
+
+| Symbol                         | Meaning                                                |
+|--------------------------------|--------------------------------------------------------|
+| `g_wd_state`                   | High byte: 1=KICK, 2=PAUSED_KICK, 3=SILENT. Low 24 b: kick count. |
+| `g_ipc_shared.c0_heartbeat`    | At `0x2007A014` — Core 0 idle-hook tick counter.       |
+| `g_ipc_shared.wd_pause`        | At `0x2007A018` — non-zero while a long op is pausing. |
+| `g_mokya_wd_test_freeze_heartbeat` (Core 0 BSS) | Test hook: write 1 to halt the heartbeat → forces wd_silent → chip reset within ~7 s. |
+
+### 9.5 Cross-reset postmortem capture (implemented 2026-04-27)
+
+RP2350 SRAM survives watchdog reset and SYSRESETREQ; only POR/BOR clears it. Two
+128-byte `mokya_postmortem_t` slots live at `0x2007FD00` (Core 0) and `0x2007FD80`
+(Core 1) inside `g_ipc_shared`, and `ipc_shared_init()` is partial-init — it skips
+the postmortem window so previous-boot snapshots are readable on the next boot.
+
+**Capture paths** (all set `magic = 0xDEADC0DE` after writing fields):
+
+| `cause` | When                        | Writer                                                    |
+|---------|-----------------------------|-----------------------------------------------------------|
+| 1 WD_SILENT       | `wd_task` KICK→SILENT transition, before stopping kicks  | `mokya_pm_snapshot_silent()`            |
+| 2 HARDFAULT       | strong override of `isr_hardfault` on either core         | `mokya_pm_fault_capture()` / `_c0`      |
+| 3 MEMMANAGE       | strong override of `isr_memmanage`                        | same                                    |
+| 4 BUSFAULT        | strong override of `isr_busfault`                         | same                                    |
+| 5 USAGEFAULT      | strong override of `isr_usagefault`                       | same                                    |
+| 6 PANIC           | (reserved — explicit `panic()` hook, not yet wired)       | —                                       |
+| 7 GRACEFUL_REBOOT | `RebootNotifier::onReboot` before `Power::reboot()` delay | `mokya_pm_snapshot_graceful_reboot()`   |
+
+**Captured fields** (see `firmware/shared/ipc/mokya_postmortem.h`): magic + cause +
+`timestamp_us` + originating core; full Cortex-M stacked frame (PC, LR, SP, PSR, R0..R3,
+R12, EXC_RETURN); SCB fault status (CFSR, HFSR, MMFAR, BFAR); watchdog liveness
+context (`c0_heartbeat`, `wd_state`, `wd_silent_max`, `wd_pause`); FreeRTOS current
+task name (Core 1 only — Core 0 path skips it for fault-context simplicity). Total
+128 B / slot.
+
+**Surface path:** `mokya_pm_surface_on_boot()` in `firmware/core1/src/debug/postmortem.c`
+runs once at the top of `main()` on Core 1 (after `SEGGER_RTT_Init()`). It TRACE-prints
+both slots if their magic is set, then clears the magic — payload stays intact for SWD
+inspection. Core 0 deliberately doesn't self-print: its early-boot Serial isn't reliably
+enumerated, and Core 1's RTT works from the very first boot iteration.
+
+**Test hooks:**
+
+- `g_mokya_wd_test_freeze_heartbeat` (Core 0): write 1 via SWD → halts c0_heartbeat
+  → wd_task detects silence → chip reset → postmortem_c1 records `cause=1`.
+- `g_mokya_pm_test_force_fault` (Core 1): write 1 via SWD → bridge_task polls →
+  `udf #0` → UsageFault → escalates to HardFault → postmortem_c1 records `cause=2`
+  with full CPU context.
+
+Both default to 0; no production cost. Verification 2026-04-27 confirmed all three
+implemented paths (WD_SILENT, HARDFAULT, GRACEFUL_REBOOT) capture and surface
+correctly.
+
+### 9.6 Safe-mode boot (planned — supersedes pre-2026-04-27 design)
+
+> This section pre-dates the §9.4 watchdog implementation and §9.5 postmortem
+> mechanism; the timeout / Core-1-IdleHook details below are stale. Treat it as
+> the aspirational safe-mode design only — actual numbers live in §9.4.
 
 Hardware: the single RP2350 watchdog runs an 8 s timeout and is fed by Core 1's
 `IdleHook` (§4.2). Core 0 does not feed the WDT directly — the WDT instance is claimed

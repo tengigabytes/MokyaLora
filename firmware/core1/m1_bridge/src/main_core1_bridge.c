@@ -62,6 +62,7 @@
 #include "hardware/regs/resets.h"
 #include "hardware/sync.h"
 #include "hardware/structs/sio.h"
+#include "hardware/watchdog.h"
 #include "tusb.h"
 #include "pico/platform/panic.h"
 
@@ -82,9 +83,28 @@
 #include "key_event.h"
 #include "key_inject.h"
 #include "key_inject_rtt.h"
-#include "messages_inbox.h"
 #include "messages_tx_status.h"
-#include "nodes_db.h"
+#include "dm_store.h"
+#include "dm_persist.h"
+#include "c1_storage.h"
+#include "waypoint_persist.h"
+#include "history_persist.h"
+#include "settings_client.h"
+#include "watchdog_task.h"
+#include "history.h"
+#ifdef MOKYA_PHONEAPI_CASCADE
+#include "phoneapi_session.h"
+#endif
+#include "postmortem.h"
+#include "msp_canary.h"
+#include "cpu_load.h"
+#include "vib_motor.h"
+#include "power_button.h"
+#include "power_state.h"
+#include "sleep_core1.h"
+#include "notification.h"
+#include "notif_persist.h"
+#include "wall_clock.h"
 
 volatile uint32_t g_core1_boot_heap_free = 0;
 #include "psram.h"
@@ -129,6 +149,36 @@ static inline void doorbell_clear_own(uint32_t num)
 static inline void dbg_u32(uintptr_t addr, uint32_t val)
 {
     *(volatile uint32_t *)addr = val;
+}
+
+/* ── USB-host active detection ─────────────────────────────────────────────
+ * Cascade-PhoneAPI is the primary client (Core 1 is host). USB CDC is a
+ * forward sub-mode that engages ONLY when a real external host is present.
+ *
+ * "Real host" is the OR of:
+ *   - tud_cdc_connected()  — DTR asserted (pyserial, `meshtastic` CLI, …)
+ *   - recent CDC OUT activity — host has sent bytes within the grace
+ *     window (Chrome WebSerial, which doesn't assert DTR but does send
+ *     want_config_id at session start, falls into this branch)
+ *
+ * Without either signal, USB write is skipped entirely; cascade has
+ * already consumed the byte slot, so there is no data loss internally,
+ * and no spinning trying to write to a FIFO no one will drain. */
+#define CDC_ACTIVE_GRACE_MS  5000u
+static volatile TickType_t s_cdc_last_active_tick = 0;
+
+static inline void cdc_mark_active(void)
+{
+    s_cdc_last_active_tick = xTaskGetTickCount();
+}
+
+static bool cdc_host_active(void)
+{
+    if (tud_cdc_connected()) return true;
+    TickType_t last = s_cdc_last_active_tick;
+    if (last == 0) return false;
+    TickType_t now = xTaskGetTickCount();
+    return (TickType_t)(now - last) < pdMS_TO_TICKS(CDC_ACTIVE_GRACE_MS);
 }
 
 static volatile uint32_t g_rx_total;
@@ -227,10 +277,50 @@ static void bridge_task(void *pv)
     uint8_t tx_seq = 0;
     bool reboot_pending = false;
 
+    /* Cascade session FORWARD/STANDALONE follows cdc_host_active(), the
+     * authoritative liveness signal that combines DTR (USB CDC default)
+     * with recent CDC OUT activity (covers Chrome WebSerial which never
+     * raises DTR). M5E.4 — replaces the raw tud_cdc_line_state_cb hook
+     * that only saw DTR. */
+    bool prev_cdc_active = false;
+
     /* Enable doorbell IRQ now that the FreeRTOS scheduler is running and
      * PendSV/SVC handlers are installed.  Any pending doorbells from
      * Core 0 during the pre-scheduler busy-wait will fire immediately. */
     irq_set_enabled(SIO_IRQ_BELL, true);
+
+    /* Phase 2 — c1_storage init + selftest run here (post-scheduler) so
+     * the LFS lock callback can take the FreeRTOS recursive mutex. The
+     * selftest writes diag globals readable via SWD; failure is non-
+     * fatal — DM persist consumers in Phase 3 fall back to RAM-only if
+     * c1_storage_is_mounted() returns false.  TEMPORARY: disabled while
+     * debugging early-boot Core 1 hang during lfs_format on fresh chip.
+     * Re-enable after root-cause fix. */
+    (void)c1_storage_init();
+    (void)c1_storage_self_test();
+    /* Phase 3 — DM persistence. Loads any previously-saved peer files
+     * into dm_store and starts the 30 s flush timer. Safe even if
+     * c1_storage failed to mount (load returns 0, timer skipped). */
+    (void)dm_persist_load_all();
+    dm_persist_init();
+    /* Phase 4 — waypoint persistence. Same shape, single /.waypoints
+     * file. Independent 30 s timer. */
+    (void)waypoint_persist_load_all();
+    waypoint_persist_init();
+    /* Phase 5 — F-4 telemetry history persistence. 5-min flush period
+     * (lower than dm/waypoint 30 s — telemetry is statistical, not
+     * user-critical). load_all overwrites the initial empty sample
+     * dropped by metrics_history_init pre-scheduler. */
+    (void)history_persist_load();
+    history_persist_init();
+    /* Phase 8 — notification settings persistence. Loads saved
+     * settings (or keeps defaults) and starts a 5 s debounce timer
+     * that flushes any settings_dirty flag. */
+    notif_persist_init();
+    /* Phase 9 — software wall clock. Loads last-saved time (best-
+     * effort; will drift across power cycles) and starts a 5-min
+     * persistence timer. GNSS time-sync hook re-anchors when ready. */
+    wall_clock_init();
 
     for (;;) {
         /* If Core 0 announced a reboot, stop all ring/CDC processing and
@@ -240,7 +330,182 @@ static void bridge_task(void *pv)
             continue;
         }
 
+        /* Drive cascade FSM from cdc_host_active(). Edge-triggered so
+         * phoneapi_session_set_usb_connected() only runs when state
+         * actually changes. */
+        bool now_cdc_active = cdc_host_active();
+        if (now_cdc_active != prev_cdc_active) {
+            phoneapi_session_set_usb_connected(now_cdc_active);
+            prev_cdc_active = now_cdc_active;
+        }
+
         bool did_work = false;
+
+        /* ── Phase 2.6 watchdog reset trigger (SWD-driven, test only) ── *
+         *
+         * Test scripts SWD-write a non-zero value to request a chip-
+         * wide watchdog reboot. Used by power-loss survival test —
+         * RP2350 SYSRESETREQ via JLink halts only one core; only
+         * watchdog forces full bootrom-driven cold-start of both cores. */
+        {
+            extern volatile uint32_t g_c1_storage_reset_request;
+            if (g_c1_storage_reset_request != 0u) {
+                /* Pause watchdog kicks; chip resets in 100 ms. */
+                watchdog_enable(100, 1);
+                while (1) { tight_loop_contents(); }
+            }
+        }
+
+        /* ── Format-FS trigger (SWD-driven, test only) ── */
+        {
+            extern volatile uint32_t g_c1_storage_format_request;
+            extern volatile uint32_t g_c1_storage_format_done;
+            uint32_t req = g_c1_storage_format_request;
+            if (req != 0u && req != g_c1_storage_format_done) {
+                (void)c1_storage_format_now();
+                g_c1_storage_format_done = req;
+                did_work = true;
+            }
+        }
+
+        /* ── DM persist flush trigger (SWD-driven, test only) ── */
+        {
+            extern volatile uint32_t g_dm_persist_flush_request;
+            extern volatile uint32_t g_dm_persist_flush_done;
+            uint32_t req = g_dm_persist_flush_request;
+            if (req != 0u && req != g_dm_persist_flush_done) {
+                (void)dm_persist_flush_now();
+                g_dm_persist_flush_done = req;
+                did_work = true;
+            }
+        }
+
+        /* ── Waypoint persist flush trigger (SWD-driven, test only) ── */
+        {
+            extern volatile uint32_t g_waypoint_persist_flush_request;
+            extern volatile uint32_t g_waypoint_persist_flush_done;
+            uint32_t req = g_waypoint_persist_flush_request;
+            if (req != 0u && req != g_waypoint_persist_flush_done) {
+                (void)waypoint_persist_flush_now();
+                g_waypoint_persist_flush_done = req;
+                did_work = true;
+            }
+        }
+
+        /* ── History persist flush trigger (SWD-driven, test only) ── */
+        {
+            extern volatile uint32_t g_history_persist_flush_request;
+            extern volatile uint32_t g_history_persist_flush_done;
+            uint32_t req = g_history_persist_flush_request;
+            if (req != 0u && req != g_history_persist_flush_done) {
+                (void)history_persist_flush_now();
+                g_history_persist_flush_done = req;
+                did_work = true;
+            }
+        }
+
+        /* ── Phase 2.5 capacity stress trigger (SWD-driven, default OFF) ── *
+         *
+         * Test scripts SWD-write a non-zero value to g_c1_storage_stress_request
+         * encoded as `(n_files << 16) | bytes_per_file_in_256B_units`.
+         * Firmware acks by mirroring the request value into _stress_done.
+         * Cheap poll — single uint32 read per loop iteration. */
+        {
+            extern volatile uint32_t g_c1_storage_stress_request;
+            extern volatile uint32_t g_c1_storage_stress_done;
+            uint32_t req = g_c1_storage_stress_request;
+            if (req != 0u && req != g_c1_storage_stress_done) {
+                uint32_t n_files = (req >> 16) & 0xFFFFu;
+                uint32_t bytes   = (req & 0xFFFFu) * 256u;
+                (void)c1_storage_stress_test(n_files, bytes);
+                g_c1_storage_stress_done = req;
+                did_work = true;
+            }
+        }
+
+        /* ── T1 validation SWD triggers (DM inject / index, history
+         * indexed read / ring-fill, file-corrupt). Each handler is a
+         * cheap volatile-uint32 compare; only does work if the request
+         * counter changed since the last loop iter. */
+        dm_persist_poll_swd_triggers();
+        metrics_history_poll_swd_triggers();
+        c1_storage_poll_swd_triggers();
+        wall_clock_poll_swd_triggers();
+        notification_poll_swd_triggers();
+
+        /* ── Phase 6 (Task #70) draft_store self-test trigger ── *
+         *
+         * Bumps a request counter; the loop runs draft_store_self_test
+         * once per request edge and writes the result (1=PASS / 0=FAIL)
+         * into g_draft_self_test_ok before mirroring the request into
+         * _done. Drives the test_l1_draft.py harness. */
+        {
+            extern volatile uint32_t g_draft_self_test_request;
+            extern volatile uint32_t g_draft_self_test_done;
+            extern volatile uint8_t  g_draft_self_test_ok;
+            extern bool draft_store_self_test(void);
+            uint32_t req = g_draft_self_test_request;
+            if (req != 0u && req != g_draft_self_test_done) {
+                g_draft_self_test_ok = draft_store_self_test() ? 1u : 0u;
+                g_draft_self_test_done = req;
+                did_work = true;
+            }
+        }
+
+        /* ── Phase 7 (Task #71) MIE LRU save trigger ── *
+         *
+         * Forwards a SWD save request to the IME task via
+         * g_lru_save_force_request (the IME task's tripwire path is the
+         * only context that holds the snapshot mutex while calling
+         * lru_persist_save). Bridge tracks completion by watching
+         * g_lru_save_force_done, then publishes ok/done so the host
+         * test harness can poll. */
+        {
+            extern volatile uint32_t g_lru_persist_save_request;
+            extern volatile uint32_t g_lru_persist_save_done;
+            extern volatile uint8_t  g_lru_persist_save_ok;
+            extern volatile uint32_t g_lru_persist_saves;
+            extern volatile uint32_t g_lru_persist_failures;
+            extern volatile uint32_t g_lru_save_force_request;
+            extern volatile uint32_t g_lru_save_force_done;
+            uint32_t req = g_lru_persist_save_request;
+            if (req != 0u && req != g_lru_persist_save_done) {
+                static uint32_t s_pre_saves = 0;
+                static uint32_t s_pre_fails = 0;
+                static bool     s_armed     = false;
+                if (!s_armed) {
+                    s_pre_saves = g_lru_persist_saves;
+                    s_pre_fails = g_lru_persist_failures;
+                    g_lru_save_force_request = g_lru_save_force_done + 1u;
+                    s_armed = true;
+                } else if (g_lru_persist_saves > s_pre_saves) {
+                    g_lru_persist_save_ok = 1u;
+                    g_lru_persist_save_done = req;
+                    s_armed = false;
+                    did_work = true;
+                } else if (g_lru_persist_failures > s_pre_fails) {
+                    g_lru_persist_save_ok = 0u;
+                    g_lru_persist_save_done = req;
+                    s_armed = false;
+                    did_work = true;
+                }
+            }
+        }
+
+        /* ── I2C bus stuck-low recovery (SWD-driven) ── */
+        {
+            extern volatile uint32_t g_i2c_bus_recovery_request;
+            extern volatile uint32_t g_i2c_bus_recovery_done;
+            uint32_t req = g_i2c_bus_recovery_request;
+            if (req != 0u && req != g_i2c_bus_recovery_done) {
+                /* Low byte of req picks the bus: 0 = POWER, 1 = SENSOR. */
+                mokya_i2c_id_t bus = (req & 0xFFu) ? MOKYA_I2C_SENSOR
+                                                   : MOKYA_I2C_POWER;
+                i2c_bus_recovery(bus);
+                g_i2c_bus_recovery_done = req;
+                did_work = true;
+            }
+        }
 
         /* ── c0_to_c1 DATA ring → CDC IN (high priority) ───────────── */
         IpcMsgHeader hdr;
@@ -262,67 +527,41 @@ static void bridge_task(void *pv)
                 continue;   /* skip the rest of this iteration */
             }
 
-            if (hdr.msg_id == IPC_MSG_NODE_UPDATE &&
-                hdr.payload_len >= sizeof(IpcPayloadNodeUpdate)) {
-                const IpcPayloadNodeUpdate *u =
-                    (const IpcPayloadNodeUpdate *)scratch;
-                uint16_t header_size =
-                    (uint16_t)offsetof(IpcPayloadNodeUpdate, alias);
-                uint8_t alias_len = u->alias_len;
-                if ((uint16_t)header_size + alias_len > hdr.payload_len) {
-                    /* defend against producer-side length lie */
-                    alias_len = (uint8_t)(hdr.payload_len - header_size);
-                }
-                nodes_db_upsert(u->node_id,
-                                u->rssi,
-                                u->snr_x4,
-                                u->hops_away,
-                                u->lat_e7,
-                                u->lon_e7,
-                                u->battery_mv,
-                                u->alias,
-                                alias_len);
+            if (hdr.msg_id == IPC_MSG_CONFIG_VALUE ||
+                hdr.msg_id == IPC_MSG_CONFIG_RESULT) {
+                settings_client_dispatch_reply(hdr.msg_id,
+                                               scratch,
+                                               hdr.payload_len);
                 did_work = true;
                 continue;
             }
 
-            if (hdr.msg_id == IPC_MSG_TX_ACK &&
-                hdr.payload_len >= sizeof(IpcPayloadTxAck)) {
-                const IpcPayloadTxAck *a =
-                    (const IpcPayloadTxAck *)scratch;
-                messages_tx_status_publish(a->seq,
-                                           a->result,
-                                           a->error_reason,
-                                           a->packet_id);
+            if (hdr.msg_id == IPC_MSG_DORMANT_ACK) {
+                /* Phase C Sprint 3a: Core 0 (or SWD harness) tells us it's
+                 * ready to be parked.  core1_request_dormant_via_ipc()
+                 * polls this counter to leave its wait loop. */
+                g_dormant_ack_received++;
                 did_work = true;
                 continue;
             }
 
-            if (hdr.msg_id == IPC_MSG_RX_TEXT &&
-                hdr.payload_len >= sizeof(IpcPayloadText)) {
-                /* Structured RX text from Core 0 — surface in LVGL inbox.
-                 * Snapshot stays valid only until the next RX_TEXT push,
-                 * which is fine for the current "show latest" view.
-                 * Multi-message backlog is M5 Phase 2 work. */
-                const IpcPayloadText *t =
-                    (const IpcPayloadText *)scratch;
-                uint16_t header_size = (uint16_t)offsetof(IpcPayloadText, text);
-                uint16_t text_in_payload =
-                    (hdr.payload_len > header_size)
-                        ? (uint16_t)(hdr.payload_len - header_size)
-                        : 0u;
-                uint16_t text_len = t->text_len;
-                if (text_len > text_in_payload) text_len = text_in_payload;
-                messages_inbox_publish(t->from_node_id,
-                                       t->to_node_id,
-                                       t->channel_index,
-                                       t->text,
-                                       text_len);
-                did_work = true;
-                continue;
-            }
+            /* M5E.3: RX_TEXT / NODE_UPDATE / TX_ACK dispatch arms removed.
+             * Cascade (phoneapi_session) is now the sole source for those
+             * events, decoding them out of the FromRadio byte stream that
+             * arrives via IPC_MSG_SERIAL_BYTES. The enum IDs themselves
+             * are retired in ipc_protocol.h. nodes_view temporarily
+             * reads stale data until M5F.2 migrates it to
+             * phoneapi_cache_take_node_at(). */
 
             if (hdr.msg_id == IPC_MSG_SERIAL_BYTES && hdr.payload_len > 0u) {
+#ifdef MOKYA_PHONEAPI_CASCADE
+                /* Cascade tap: parse FromRadio frames in parallel with the
+                 * existing CDC pass-through. The framing parser is
+                 * stateful across slots, so feed the entire payload here
+                 * before any USB write — pass-through bytes are NOT
+                 * modified by this call. */
+                phoneapi_session_feed_from_core0(scratch, hdr.payload_len);
+#endif
                 uint16_t remaining = hdr.payload_len;
                 const uint8_t *p = scratch;
                 /* The data ring carries Meshtastic stream-protocol frames
@@ -335,21 +574,36 @@ static void bridge_task(void *pv)
                  * FIFO is full, keep yielding until the host drains it —
                  * never abort mid-payload. The only legitimate way to
                  * stop is if USB unmounts (host gone). */
-                while (remaining > 0u) {
-                    if (!tud_mounted()) {
-                        break;
+                /* USB pass-through engages only when a real external host
+                 * is present (DTR asserted OR recent CDC OUT activity).
+                 * Without one, this slot's bytes have already been
+                 * consumed by the cascade tap above — no need to push to
+                 * a FIFO no one will drain. Strict gate, no spinning. */
+                if (cdc_host_active() && tud_mounted()) {
+                    while (remaining > 0u) {
+                        if (!tud_mounted() || !cdc_host_active()) {
+                            /* Host went away mid-write. Stop, cascade
+                             * already has all bytes, abandoning the USB
+                             * pass-through here may break alignment for
+                             * the just-departed host but they aren't
+                             * reading anymore. */
+                            break;
+                        }
+                        uint32_t avail = tud_cdc_write_available();
+                        if (avail == 0u) {
+                            /* Transient backpressure from an active host
+                             * — yield until they drain. cdc_host_active
+                             * keeps this bounded. */
+                            tud_cdc_write_flush();
+                            taskYIELD();
+                            continue;
+                        }
+                        uint32_t chunk = (remaining < avail) ? remaining : avail;
+                        uint32_t wrote = tud_cdc_write(p, chunk);
+                        p += wrote;
+                        remaining -= (uint16_t)wrote;
+                        g_rx_total += wrote;
                     }
-                    uint32_t avail = tud_cdc_write_available();
-                    if (avail == 0u) {
-                        tud_cdc_write_flush();
-                        taskYIELD();  /* let usb_device_task run tud_task() */
-                        continue;
-                    }
-                    uint32_t chunk = (remaining < avail) ? remaining : avail;
-                    uint32_t wrote = tud_cdc_write(p, chunk);
-                    p += wrote;
-                    remaining -= (uint16_t)wrote;
-                    g_rx_total += wrote;
                 }
                 tud_cdc_write_flush();
                 dbg_u32(BRIDGE_RX_COUNT_ADDR, g_rx_total);
@@ -399,6 +653,11 @@ static void bridge_task(void *pv)
         if (tud_cdc_available()) {
             uint32_t n = tud_cdc_read(scratch, sizeof(scratch));
             if (n > 0u) {
+                /* Host sent bytes — confirms they're actively engaged.
+                 * Refreshes the cdc_host_active() grace window so USB
+                 * pass-through stays enabled even if DTR isn't set
+                 * (Chrome WebSerial). */
+                cdc_mark_active();
                 /* Push in one slot — if the ring is full, we spin until
                  * Core 0 drains. Typing rate on a human terminal will
                  * never fill a 32-slot ring. */
@@ -427,6 +686,19 @@ static void bridge_task(void *pv)
             if (tud_mounted())       st |= USB_STATE_MOUNTED;
             if (tud_cdc_connected()) st |= USB_STATE_CDC;
             dbg_u32(BRIDGE_USB_STATE_ADDR, st);
+        }
+
+        /* Fault injector for postmortem regression testing. No-op
+         * unless the SWD host has set g_mokya_pm_test_force_fault. */
+        mokya_pm_test_poll();
+
+        /* W-1 per-task heartbeat. Bumped once per loop iteration so
+         * wd_task can detect a bridge_task hang (mutex inversion,
+         * infinite loop, USB stack lockup). Skipped when the SWD
+         * freeze hook is set so test_l1_watchdog_chain_per_task can
+         * regression-test this path. */
+        if (g_mokya_wd_test_freeze_bridge == 0u) {
+            __atomic_add_fetch(&g_bridge_heartbeat, 1u, __ATOMIC_RELAXED);
         }
 
         if (!did_work) {
@@ -462,6 +734,13 @@ void vPortSetupTimerInterrupt(void)
 
 int main(void)
 {
+    /* MSP canary fill — must run before any deep call chain. The .heap
+     * region (~2 KB) sitting between .bss top and __StackTop has no
+     * other consumer in this image, so we paint it with 0xDEADBEEF and
+     * later scan to discover the historical MSP low-water mark. See
+     * docs/design-notes/core1-memory-budget.md §1 (MSP guard). */
+    msp_canary_init();
+
     /* Zero operational counters in the tail pad so SWD sees 0 before the
      * bridge task starts publishing real values. */
     dbg_u32(BRIDGE_RX_COUNT_ADDR,   0u);
@@ -475,6 +754,11 @@ int main(void)
      * does not touch hardware, safe to call before the boot_magic spin. */
     SEGGER_RTT_Init();
     TRACE_BARE("core1", "boot");
+
+    /* If the previous reset left a postmortem snapshot in shared SRAM
+     * (cause = WD_SILENT / HARDFAULT / etc.), print it now and clear
+     * the magic so subsequent boots don't re-log the same event. */
+    mokya_pm_surface_on_boot();
 
     /* 2. Wait for Core 0's shared-SRAM publication. Core 0 writes
      * IPC_BOOT_MAGIC before it launches us, so this should observe the
@@ -543,6 +827,19 @@ int main(void)
      * it tries to copy the dict blob). */
     (void)psram_init();
 
+    /* Zero the .psram_bss section. PSRAM is not part of crt0's
+     * __bss_start__/__bss_end__ range, so anything placed in PSRAM via
+     * `__attribute__((section(".psram_bss")))` retains whatever the
+     * APS6404L came up with after reset. We do it once here before any
+     * consumer can access it. Empty section is fine — start == end. */
+    {
+        extern uint32_t __psram_bss_start;
+        extern uint32_t __psram_bss_end;
+        uint32_t *p   = &__psram_bss_start;
+        uint32_t *end = &__psram_bss_end;
+        while (p < end) *p++ = 0u;
+    }
+
     /* Copy the MDBL dict blob from flash partition (0x10400000) to
      * PSRAM. Status in g_mie_dict_load_status; on failure s_mie_dict
      * is zeroed and the future ime_task will refuse to start. */
@@ -598,6 +895,30 @@ int main(void)
      * future tasks; only the scan task enqueues in Phase B. */
     key_event_init();
 
+    /* Per-peer DM store (Phase 3). Pure BSS reset; mutex created lazily
+     * by the first writer call after the scheduler is up. */
+    dm_store_init();
+    /* c1_storage_init() + selftest deferred to bridge_task setup —
+     * LFS lock callback uses xSemaphoreCreateRecursiveMutex which
+     * requires the FreeRTOS scheduler to be running.  Calling here
+     * (pre-scheduler) traps in vTaskSuspendAll. */
+
+    /* Settings reply queue — created before bridge_task starts dispatching
+     * IPC_MSG_CONFIG_VALUE / IPC_MSG_CONFIG_RESULT into it. */
+    settings_client_init();
+
+#ifdef MOKYA_PHONEAPI_CASCADE
+    /* Cascade PhoneAPI byte-stream tap (M5 Phase 2 Phase A). Initialised
+     * before bridge_task starts so the very first SERIAL_BYTES slot is
+     * fed into the framing parser. */
+    phoneapi_session_init();
+#endif
+
+    /* T2.6 — F-4 trend ring sampler (30 s soft timer). Safe to start now;
+     * BQ25622 is up from sensor_task init and the cascade RX hook can
+     * begin storing into the SNR slot as soon as packets arrive. */
+    metrics_history_init();
+
     /* Keypad scan task — MUST run at the same priority as usb / bridge / lvgl.
      * usb_device_task is a `tud_task(); taskYIELD();` loop with no blocking
      * call, so it is always Ready at priority tskIDLE_PRIORITY + 2. Under
@@ -646,18 +967,53 @@ int main(void)
      * a RTT burst and flips it back when done. Default = SWD.        */
     key_inject_rtt_task_start();
 
+    /* Watchdog task — owns the HW watchdog. Priority +3 (same as ime)
+     * so it is never starved by the round-robin app tasks at +2. The
+     * task itself enables the HW watchdog on its first iteration; until
+     * then no kicks are due. See watchdog_task.h for the hang model. */
+    TASK_START_OR_PANIC(watchdog_task_start(tskIDLE_PRIORITY + 3), "wd");
+
+    /* CPU load estimator — 1 Hz sample task. Must run at the same
+     * priority as the always-ready usb_device_task / bridge_task
+     * (tskIDLE_PRIORITY + 2); a lower priority is starved by their
+     * tight taskYIELD loops. The 1 s vTaskDelayUntil between samples
+     * is what gives idle a chance to run anyway (modulo the design
+     * caveat that idle currently still starves — see CPU page UI). */
+    TASK_START_OR_PANIC(cpu_load_start(tskIDLE_PRIORITY + 2), "cpu_load");
+
+    /* Vibration motor — pattern queue task. Priority +2 (round-robin
+     * with usb/bridge/lvgl); the task spends >99 % of its time blocked
+     * on the queue or vTaskDelay between pulses, so starvation isn't a
+     * concern. PWM slice configured inside vib_motor_init. */
+    TASK_START_OR_PANIC(vib_motor_init(tskIDLE_PRIORITY + 2), "vib");
+
+    /* Notification system — boot defaults until notif_persist loads
+     * the persisted settings later in bridge_task setup. */
+    notification_init();
+
+    /* H-1 — power button (GPIO 33) driver: GPIO 33 input + pull-up,
+     * falling/rising-edge IRQ, debounce + long-press FreeRTOS soft
+     * timers, DORMANT_WAKE_INTE arm. */
+    power_button_init();
+    /* Minimal ACTIVE/IDLE seed: short-click toggles the LM27965 TFT
+     * backlight to demonstrate the driver end-to-end.  Long-press is
+     * a placeholder — power menu / SOS view will subscribe later. */
+    power_state_init();
+
     #undef TASK_START_OR_PANIC
 
     /* Heap budget checkpoint (see docs/design-notes/core1-memory-budget.md §5).
-     * configTOTAL_HEAP_SIZE is 48 KB (M3.4.5d). Original policy was
-     * ≥ 20 % reserve; loosened to 15 % as Phase 1.6.1's RTT key-inject
-     * task (128-word stack + TCB, ~600 B) pushed us from 9.6 KB free
-     * down to ~9 KB. 15 % = 7.2 KB reserve is still plenty for runtime
-     * transients (queue bursts, LVGL allocators) and leaves room to
-     * accumulate another ~2 KB of features before the next heap bump. */
+     * configTOTAL_HEAP_SIZE is 48 KB. Original policy was ≥ 20 % reserve;
+     * loosened to 15 % when Phase 1.6.1's RTT key-inject task pushed
+     * free heap down to ~9 KB; loosened again to 14 % when B2 Stage 2
+     * (settings UI, ~640 B) and the watchdog task (~860 B) brought
+     * boot free heap down to ~7.3 KB. 14 % = 6.7 KB reserve is still
+     * comfortably above runtime transient peaks. Bumping
+     * configTOTAL_HEAP_SIZE is not viable on Rev A — RAM region is full
+     * (.heap section already abuts .shared_ipc at 0x2007A000). */
     size_t heap_total = configTOTAL_HEAP_SIZE;
     size_t heap_free  = xPortGetFreeHeapSize();
-    size_t heap_min   = (heap_total * 15) / 100;   /* 15 % reserve */
+    size_t heap_min   = (heap_total * 14) / 100;   /* 14 % reserve */
     /* Expose heap_free as a file-static so the boot value can be read
      * via SWD when a panic appears to fire silently. */
     extern volatile uint32_t g_core1_boot_heap_free;

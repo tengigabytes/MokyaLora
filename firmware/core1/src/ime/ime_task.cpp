@@ -14,8 +14,11 @@
  * SPDX-License-Identifier: MIT
  */
 #include "ime_task.h"
+#include "draft_store.h"
 #include "lru_persist.h"
 #include "mokya_trace.h"
+#include "view_router.h"
+#include "watchdog_task.h"
 
 #include <cstring>
 #include <new>
@@ -27,10 +30,30 @@
 #include "hardware/xip_cache.h"
 
 #include <mie/ime_logic.h>
+#include <mie/utf8.h>
 #include <mie/trie_searcher.h>
 #include <mie/composition_searcher.h>
 
 #include "key_event.h"
+
+/* Phase 7 — extern symbols touched inside the anonymous namespace
+ * below. Declared at file scope so the namespace doesn't mangle them.
+ * SWD-driven LRU save tripwire lives in lru_persist.cpp; the LFS
+ * mount probe is in c1_storage.c. */
+extern "C" {
+extern volatile uint32_t g_lru_save_force_request;
+extern volatile uint32_t g_lru_save_force_done;
+bool c1_storage_is_mounted(void);
+}
+
+/* Idle-mode flag — drains the queue but skips process_key. See ime_task.h.
+ * volatile + naturally-aligned bool: read/write is atomic on M33.       */
+static volatile bool s_ime_idle_mode = false;
+
+extern "C" void ime_task_set_idle(bool idle)
+{
+    s_ime_idle_mode = idle;
+}
 
 namespace {
 
@@ -207,8 +230,30 @@ void ime_task_fn(void *) {
     uint32_t last_committed_count  = 0;
     uint32_t last_commit_ms        = now_ms();
     uint8_t  last_mode_byte        = ime_view_mode_byte();
+    bool     lru_load_attempted    = false;
 
     for (;;) {
+        /* W-1 per-task heartbeat. Bumped at the top of each iteration
+         * (before any potentially-blocking call) so wd_task can detect
+         * an ime_task hang. Skipped while SWD freeze hook is set. */
+        if (g_mokya_wd_test_freeze_ime == 0u) {
+            __atomic_add_fetch(&g_ime_heartbeat, 1u, __ATOMIC_RELAXED);
+        }
+
+        /* Phase 7 — Best-effort LRU restore once c1_storage is mounted.
+         * Bridge_task initialises LFS; this loop polls until the mount
+         * succeeds, then takes the snapshot mutex and pulls the saved
+         * blob into ImeLogic. Failure (file missing / corrupt) leaves
+         * the cache empty — same as first-boot behaviour. */
+        if (!lru_load_attempted) {
+            if (c1_storage_is_mounted()) {
+                xSemaphoreTake(g_snapshot_mutex, portMAX_DELAY);
+                (void)lru_persist_load(g_ime);
+                xSemaphoreGive(g_snapshot_mutex);
+                lru_load_attempted = true;
+            }
+        }
+
         key_event_t ev{};
         bool got_ev = key_event_pop(&ev, pdMS_TO_TICKS(kTickMs));
 
@@ -222,8 +267,9 @@ void ime_task_fn(void *) {
             TRACE("ime", "key_pop", "kc=0x%02x,p=%u",
                   (unsigned)ev.keycode, (unsigned)ev.pressed);
         }
+        bool process = got_ev && !s_ime_idle_mode;
         xSemaphoreTake(g_snapshot_mutex, portMAX_DELAY);
-        if (got_ev) {
+        if (process) {
             mie::KeyEvent mev;
             mev.keycode = (mokya_keycode_t)ev.keycode;
             mev.pressed = ev.pressed != 0;
@@ -234,12 +280,14 @@ void ime_task_fn(void *) {
             g_ime->process_key(mev);
             TRACE_BARE("ime", "proc_end");
         }
-        TRACE_BARE("ime", "tick_start");
+        /* tick fires at ~50 Hz; gated behind MOKYA_TRACE_VERBOSE so the
+         * 174 evt/s idle floor doesn't saturate the RTT up-buffer. */
+        TRACE_BARE_VERBOSE("ime", "tick_start");
         g_ime->tick(now_ms());
-        TRACE_BARE("ime", "tick_end");
+        TRACE_BARE_VERBOSE("ime", "tick_end");
         xSemaphoreGive(g_snapshot_mutex);
 
-        if (got_ev) {
+        if (process) {
             __atomic_add_fetch(&g_ime_dirty_counter, 1u, __ATOMIC_RELEASE);
             TRACE_BARE("ime", "done");
         }
@@ -266,7 +314,14 @@ void ime_task_fn(void *) {
         bool idle_tripwire     = g_lru_save_dirty &&
                                  (now - last_commit_ms) >= kLruSaveIdleMs;
 
-        if (commit_tripwire || mode_tripwire || idle_tripwire) {
+        /* Phase 7 — SWD-forced save. The bridge_task SWD trigger sets
+         * g_lru_save_force_request; the ime task fires once and clears
+         * the request by mirroring it into _force_done. Used by the
+         * test_l1_lru_lfs harness to trigger a save without waiting
+         * 30 s for the idle tripwire. */
+        bool force_tripwire    = (g_lru_save_force_request != g_lru_save_force_done);
+
+        if (commit_tripwire || mode_tripwire || idle_tripwire || force_tripwire) {
             TRACE("ime", "lru_save", "reason=%u,commits=%u",
                   (unsigned)(commit_tripwire ? 0 : (mode_tripwire ? 1 : 2)),
                   (unsigned)commits_now);
@@ -279,6 +334,9 @@ void ime_task_fn(void *) {
             last_committed_count = commits_now;
             last_mode_byte       = mode_now;
             g_lru_save_dirty     = false;
+            if (force_tripwire) {
+                g_lru_save_force_done = g_lru_save_force_request;
+            }
         }
     }
 }
@@ -351,10 +409,18 @@ bool ime_task_start(const mie_dict_pointers_t *dict, UBaseType_t priority) {
      * this still leaves headroom well above the 20 % panic threshold. */
     if (!lru_persist_init()) return false;
 
-    /* Best-effort restore of the personalised LRU cache from flash.
-     * An unprogrammed (all 0xFF) partition returns false here and the
-     * engine runs with an empty cache — same as first-boot behaviour. */
-    lru_persist_load(g_ime);
+    /* LRU restore deferred to the first ime_task_fn iteration —
+     * c1_storage isn't mounted yet at this point in cold boot, and
+     * lru_persist_load needs a usable LFS. Phase 7 (Task #71) move:
+     * pre-LFS the load could happen here because flash XIP was
+     * available unconditionally. */
+
+    /* Phase 2 draft store init. The accompanying `draft_store_self_test`
+     * is intentionally NOT called here — it erases two flash sectors on
+     * every boot, which would compound the W25Q128JW endurance budget
+     * for no production benefit. Run it ad-hoc via gdb / a temporary
+     * call when regressing the partition format. */
+    (void)draft_store_init();
 
     g_snapshot_mutex = xSemaphoreCreateMutex();
     if (!g_snapshot_mutex) return false;
@@ -478,6 +544,165 @@ const char *ime_view_picker_cell(int idx) {
 }
 int ime_view_picker_selected(void) {
     return g_ime ? g_ime->picker_selected() : 0;
+}
+
+/* ── Generic text-input request (post-Stage 3) ──────────────────────── *
+ *
+ * One request in flight at a time; rejected with `false` if re-entered.
+ * Target view is `VIEW_ID_IME` (view_router.h enum).
+ */
+
+struct text_request_state_t {
+    bool             active;
+    uint16_t         max_bytes;
+    uint8_t          flags;
+    uint8_t          layout;     /* IME_TEXT_LAYOUT_* */
+    uint32_t         draft_id;   /* 0 = no flash persistence */
+    ime_text_done_fn done;
+    void            *ctx;
+};
+static text_request_state_t s_text_req = {false, 0, 0, 0, 0, nullptr, nullptr};
+
+static void seed_text_unsafe(const char *utf8, int byte_len)
+{
+    /* Caller must hold g_snapshot_mutex. */
+    if (byte_len < 0) byte_len = 0;
+    if (byte_len > (int)kTextCapacity) byte_len = (int)kTextCapacity;
+    if (byte_len > 0 && utf8 != NULL) {
+        std::memcpy(g_text, utf8, (size_t)byte_len);
+    }
+    g_text_len = byte_len;
+    g_cursor   = byte_len;
+    g_text[g_text_len] = '\0';
+}
+
+static void modal_trampoline(bool committed, void *ctx)
+{
+    (void)ctx;   /* user ctx is in s_text_req.ctx, not this */
+    if (!s_text_req.active) return;
+
+    /* Snapshot user state then clear the slot so the callback can
+     * legitimately call ime_request_text again (one-shot chain). */
+    ime_text_done_fn done       = s_text_req.done;
+    void            *user_ctx   = s_text_req.ctx;
+    uint16_t         max_bytes  = s_text_req.max_bytes;
+    uint32_t         draft_id   = s_text_req.draft_id;
+    s_text_req.active   = false;
+    s_text_req.done     = nullptr;
+    s_text_req.ctx      = nullptr;
+    s_text_req.draft_id = 0;
+    s_text_req.layout   = 0;
+
+    size_t len = (g_text_len < 0) ? 0 : (size_t)g_text_len;
+    if (max_bytes > 0) {
+        len = mie_utf8_truncate(g_text, len, (size_t)max_bytes);
+    }
+
+    /* Draft persistence:
+     *   committed = true (FUNC) → user finished, drop any saved draft.
+     *   committed = false (BACK) → user backed out; if there's content,
+     *     stash it for the next entry. Empty = same as clear.            */
+    if (draft_id != 0) {
+        if (committed) {
+            draft_store_clear(draft_id);
+        } else {
+            draft_store_save(draft_id, g_text, len);
+        }
+    }
+
+    if (done) done(committed, g_text, (uint16_t)len, user_ctx);
+
+    /* Always clear so the next request starts fresh; mirrors the
+     * historical messages_send + Stage 3 behaviour. Acquires the
+     * mutex via the public helper. */
+    ime_view_clear_text();
+}
+
+bool ime_request_text_active(void)
+{
+    return s_text_req.active;
+}
+
+bool ime_request_text(const ime_text_request_t *req,
+                     ime_text_done_fn          done,
+                     void                     *ctx)
+{
+    if (req == nullptr || done == nullptr)        return false;
+    if (s_text_req.active)                        return false;
+    if (g_snapshot_mutex == nullptr)              return false;
+
+    /* Pre-fill g_text under the mutex. ime_view_clear_text takes the
+     * mutex itself, so we don't call it here; instead seed_text_unsafe
+     * runs inside our own lock. */
+    if (xSemaphoreTake(g_snapshot_mutex, pdMS_TO_TICKS(50)) != pdTRUE) {
+        return false;
+    }
+
+    /* Seed precedence:
+     *   1. Caller-supplied req->initial wins (explicit pre-fill).
+     *   2. If req->initial is NULL and a draft exists for req->draft_id,
+     *      restore it.
+     *   3. Otherwise empty.
+     *
+     * Draft load uses g_text directly to avoid the round-trip through a
+     * scratch buffer; we still UTF-8-truncate to max_bytes afterwards.   */
+    const char *seed_buf = req->initial;
+    size_t      seed_len = 0;
+    bool        seeded_from_draft = false;
+
+    if (seed_buf != nullptr) {
+        seed_len = std::strlen(seed_buf);
+    } else if (req->draft_id != 0u) {
+        size_t draft_len = 0;
+        if (draft_store_load(req->draft_id, g_text, kTextCapacity, &draft_len)) {
+            seed_buf = g_text;
+            seed_len = draft_len;
+            seeded_from_draft = true;
+        }
+    }
+
+    if (req->max_bytes > 0 && seed_len > (size_t)req->max_bytes) {
+        seed_len = mie_utf8_truncate(seed_buf, seed_len, (size_t)req->max_bytes);
+    }
+
+    if (seeded_from_draft) {
+        /* g_text already holds the draft bytes; just set length+cursor.  */
+        g_text_len         = (int)seed_len;
+        g_cursor           = (int)seed_len;
+        g_text[g_text_len] = '\0';
+    } else {
+        seed_text_unsafe(seed_buf, (int)seed_len);
+    }
+    xSemaphoreGive(g_snapshot_mutex);
+
+    /* Bump the dirty counter so the IME view's gated refresh repaints
+     * the seeded prefill on first entry. */
+    __atomic_add_fetch(&g_ime_dirty_counter, 1u, __ATOMIC_RELEASE);
+
+    s_text_req.max_bytes = req->max_bytes;
+    s_text_req.flags     = req->flags;
+    s_text_req.layout    = req->layout;
+    s_text_req.draft_id  = req->draft_id;
+    s_text_req.done      = done;
+    s_text_req.ctx       = ctx;
+    s_text_req.active    = true;
+
+    /* Overlay-modal entry for Mode A inline so the caller view (e.g.
+     * A-2 conversation history) stays visible behind the 24 px IME
+     * strip. Mode B keeps the legacy fullscreen entry that hides and
+     * stashes the caller. */
+    if (req->layout == IME_TEXT_LAYOUT_INLINE) {
+        view_router_modal_enter_overlay(VIEW_ID_IME, modal_trampoline, nullptr);
+    } else {
+        view_router_modal_enter(VIEW_ID_IME, modal_trampoline, nullptr);
+    }
+    return true;
+}
+
+uint8_t ime_request_text_layout(void)
+{
+    return s_text_req.active ? s_text_req.layout
+                             : (uint8_t)IME_TEXT_LAYOUT_FULLSCREEN;
 }
 
 } // extern "C"

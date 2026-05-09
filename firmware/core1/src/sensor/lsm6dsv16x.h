@@ -41,6 +41,13 @@ typedef struct {
 
 bool                          lsm6dsv16x_init(void);
 bool                          lsm6dsv16x_poll(void);
+
+/* Park accel + gyro in Power-Down (active=false) or restore the production
+ * 30 Hz HP cadence (active=true). Configuration registers (FS, BDU, IF_INC)
+ * are preserved across PD per Table 52 / 55, so wake just re-asserts ODR.
+ * Idd: HP combo ~0.65 mA → PD ~2.6 µA (DS13510 §4.2 / Table 4). */
+bool                          lsm6dsv16x_set_active(bool active);
+
 const lsm6dsv16x_state_t     *lsm6dsv16x_get_state(void);
 
 #endif /* MOKYA_CORE1_LSM6DSV16X_H */

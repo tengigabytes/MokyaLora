@@ -77,7 +77,11 @@ The device supports two mutually exclusive modes, selected by the user on USB in
 | PSRAM            | 8 MB QSPI (1.8 V)                                          |
 | Display          | 2.4″ IPS, 240×320, 8-bit parallel 8080                     |
 | Input            | 36-key 6×6 matrix, Schottky anti-ghost, PIO+DMA scan       |
-| Audio (Rev A)    | PDM mic + Class-D amp + SMT speaker — **Rev A only; removed in next revision.** Firmware has no audio task. |
+| Audio (Rev A)    | PDM mic + Class-D amp + SMT speaker — **Rev A footprint only; no firmware driver, no Core 0/1 audio path. Removed from Rev B.** |
+| Power button     | GPIO 33 active-low (DORMANT-wakeable). Driver: ISR + 30 ms debounce + long-press (Phase C-1, H-1).        |
+| Soft RTC         | Wall-clock UTC + TZ offset, persisted to LFS `/clock.bin`; manual or GNSS sync (Phase 9).                  |
+| Notifications    | Vibration motor + LED + status badge engine, DnD / Quiet Hours, per-conversation override (Phase 8).      |
+| Storage          | LittleFS on internal Flash — DM history, drafts, MIE LRU, notif config, wall_clock all persisted.         |
 | LoRa             | Semtech SX1262 + TCXO (Sub-GHz, mesh communication)        |
 | GNSS             | ST Teseo-LIV3FL (multi-constellation)                      |
 | Sensors          | 6-axis IMU + magnetometer + barometer                      |

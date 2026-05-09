@@ -136,10 +136,10 @@ assignment; see `docs/design-notes/mcu-gpio-allocation.md` for the GPIO map).
   - `teseo_sat_view_t` — up to 32 satellites pooled from all talkers
     (GP/GL/GA/BD), each with PRN + elevation + azimuth + SNR, plus an
     `update_count` tick for UI staleness detection.
-- **Output:** M3.4.5d **does not yet populate `IpcGpsBuf`**. Core 0 still has no
-  GPS feed; Core 1 owns the snapshot. Wiring `IpcGpsBuf` (double-buffer, atomic
-  flip, no doorbell per FA §5.4) is deferred to a later milestone alongside
-  Core 0's position adapter.
+- **Output:** M3.5 Phase 1 wired `IpcGpsBuf` with a dummy NMEA injector
+  (Core 0 sees stub fix data via the Meshtastic GPS adapter).  M3.5 Phase 2
+  (real Teseo NMEA → `IpcGpsBuf` double-buffer with atomic flip per FA §5.4)
+  is deferred — tracked as TODO L-8.
 
 ### `StatusController` — LM27965 LED Driver
 
@@ -156,6 +156,45 @@ assignment; see `docs/design-notes/mcu-gpio-allocation.md` for the GPIO map).
   to keep average motor voltage near **3.0 V** (avoid overvoltage from VSYS at
   4.2 V).
 - **Patterns:** `Click` (short), `Buzz` (long), `Alarm` (SOS rhythm).
+- **Implementation:** `firmware/core1/src/notif/vib_motor.{c,h}` (Phase 8).
+  Driven by `notification_engine` for inbound DM / mention / channel events.
+
+### `PowerButton` — GPIO 33 (Phase C-1)
+
+- **Hardware:** active-low to GND, no external pull (uses RP2350 internal pull-up
+  in normal mode; armed for DORMANT wake via INTE4 bit 6).
+- **Driver:** ISR + 30 ms software debounce + long-press timer.
+  `firmware/core1/src/power/power_button.{c,h}` (H-1, landed 2026-05-04).
+- **Events:** `SHORT_PRESS` (release < 1 s), `LONG_PRESS_BEGIN` (held ≥ 1 s),
+  `LONG_PRESS_END` (release after long press).
+- **Consumer API:** `power_button_set_callback(cb)` — currently consumed by
+  `case 8` SLEEP entry dispatch and post-SLEEP wake-to-ACTIVE.  SOS app
+  (Z-1/Z-2/Z-3) consumer still pending — see TODO H-10.
+
+### `WallClock` — Soft RTC (Phase 9)
+
+- **Implementation:** `firmware/core1/src/messages/wall_clock.{c,h}` —
+  monotonic Unix-second counter seeded from manual set or GNSS UTC.
+- **Persist:** `/clock.bin` LFS file (offset + last-known-tick), survives
+  graceful reboot; cold-boot UTC = 0 until set.
+- **GNSS sync:** opt-in toggle in SysDiag time page.  Per-tick drift
+  correction not implemented (single coarse set on enable).
+- **TZ:** manual offset (minutes) settable via SysDiag; auto-detection from
+  GNSS UBX-NAV-TIMEUTC deferred (TODO M-8).
+- **Consumers:** status bar HH:MM, DM timestamps (Phase 9b), notification
+  Quiet Hours window.
+
+### `NotificationEngine` — Phase 8
+
+- **Implementation:** `firmware/core1/src/notif/notification.{c,h}` — single
+  state machine for inbound message / mention / channel events.
+- **Outputs:** vib_motor pattern, LM27965 LED pattern, status bar badge,
+  optional toast.
+- **Persist:** `/.notif.bin` LFS file — DnD on/off + Quiet Hours window
+  (start/end minute-of-day).
+- **Per-conversation override** and **per-channel override** stored alongside.
+- **Quiet Hours:** observed against `wall_clock` local-time; falls back to
+  always-on when wall_clock not set.
 
 ---
 
@@ -189,6 +228,14 @@ triggers a full reboot from the charger's ship-mode latch.
 - LCD `Sleep In` issued; backlight off.
 - In `SLEEP`, non-essential FreeRTOS tasks are suspended; only IPC-RX, power
   management, and keypad / WoM ISRs are active.
+
+> **As-built note (2026-05-06 dir-A pivot).** SLEEP **does not** put the SX1262
+> into warm sleep — direction-A keeps the radio in continuous RX so peer DMs
+> sent during the SLEEP window are still decoded.  Core 0 saves CPU via
+> `__wfi()` in idle hook; Core 1 enters a WFI loop with scheduler suspended.
+> Trade-off: ~6 mA radio savings forgone for DM delivery reliability.
+> Phase C-2 RX_DUTY_CYCLE may partially restore this — see TODO M-9b.
+> See `docs/design-notes/dormant-entry-design.md` §17 for end-to-end test data.
 
 ### Wakeup Sources (SLEEP / SHIPPING)
 
@@ -379,16 +426,22 @@ DEL MIE-exclusive; DPAD candidates-vs-cursor split).
 - [x] `git subtree split --prefix=firmware/mie -b libmie-standalone` — branch ready.
 - [ ] Push `libmie-standalone` to `tengigabytes/libmie`; replace `firmware/mie/` with submodule *(deferred)*.
 
-**Phase 2 — Hardware integration (Rev A)**
-- [ ] `hal/rp2350/`: bridge PIO+DMA key buffer to `mie::KeyEvent`.
-- [ ] Boot loader: copy DAT + values from Flash to PSRAM; measure search latency.
-- [ ] Display: render `font_glyphs.bin` via LVGL custom font driver on NHD 2.4″.
-- [ ] UI: integrate candidate bar widget with Trie-Searcher output.
+**Phase 2 — Hardware integration (Rev A)** — ✅ landed
+- [x] `hal/rp2350/`: keypad → `mie::KeyEvent` via FreeRTOS queue.
+- [x] PSRAM dictionary load (MIE4 v4 single-blob, magic `MIE4`).
+- [x] LVGL custom font driver via `font_glyphs.bin` (MIEF, 19 320 glyphs).
+- [x] Candidate bar widget integrated with Trie-Searcher + LRU.
+- [x] Phase 1.6 personalised LRU cache (commit `937e98f`).
+- [x] Phase 1.6.1 LRU bump 64→128 entries (closed 2026-05-07 as accepted limit
+      — see `current-state/mie-status.md`).
 
-**Phase 3 — Optimisation & extension**
+**Phase 3 — Optimisation & extension** — deferred
 - [ ] Spatial + phonetic fuzzy correction.
 - [ ] User-defined word list in LittleFS, merged into DAT at runtime.
 - [ ] Additional language pack slots.
+- [ ] Bi-gram / context ranking (TODO L-7) — closed 2026-05-07; re-open only
+      if a concrete UX trigger emerges.  Design retained in
+      `docs/design-notes/archived/mie-smarten-ranking.md`.
 
 ---
 

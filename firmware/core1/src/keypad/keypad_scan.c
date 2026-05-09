@@ -31,6 +31,8 @@
 #include "keypad_scan.pio.h"
 #include "keymap_matrix.h"
 #include "key_event.h"
+#include "notification.h"
+#include "watchdog_task.h"
 
 #include "hardware/pio.h"
 #include "hardware/dma.h"
@@ -280,6 +282,11 @@ void keypad_scan_task(void *pv)
                         (void)key_event_push_hw(kc, bit != 0u);
                         TRACE("kpad", "commit", "kc=0x%02x,p=%u",
                               (unsigned)kc, (unsigned)bit);
+                        if (bit != 0u) {
+                            /* Press edge only — keypad haptic feedback. */
+                            notification_event(NOTIF_EVENT_KEYPRESS,
+                                               0xFFu, 0u);
+                        }
                         continue;
                     }
 
@@ -297,6 +304,8 @@ void keypad_scan_task(void *pv)
                             /* Short tap — emit press(flags=0) then release. */
                             (void)key_event_push_hw_flags(kc, true,  0u);
                             (void)key_event_push_hw_flags(kc, false, 0u);
+                            notification_event(NOTIF_EVENT_KEYPRESS,
+                                               0xFFu, 0u);
                             TRACE("kpad", "lp_short", "kc=0x%02x", (unsigned)kc);
                             break;
                         case LP_LONG_EMITTED:
@@ -341,7 +350,11 @@ void keypad_scan_task(void *pv)
             }
         }
 
-        g_kp_scan_tick++;
+        /* W-1 per-task heartbeat (reuses g_kp_scan_tick). Skipped while
+         * SWD freeze hook is set so wd_task can be regression-tested. */
+        if (g_mokya_wd_test_freeze_kpscan == 0u) {
+            g_kp_scan_tick++;
+        }
         vTaskDelayUntil(&last_wake, period);
     }
 }

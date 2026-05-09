@@ -224,13 +224,17 @@ signal "buffer A is stable".
 
 ## 4. FreeRTOS Rules on Core 1
 
-### 4.1 Heap is 32 KB total — size tasks accordingly
+### 4.1 Heap is 53 KB total — size tasks accordingly
 
-`configTOTAL_HEAP_SIZE = 32 * 1024` (heap_4). All task stacks, TCBs,
-queue control blocks, and `pvPortMalloc` allocations come out of this
-one pool. Check `xFreeBytesRemaining` via SWD after boot.
+`configTOTAL_HEAP_SIZE = 52 * 1024 - 288` ≈ **53 KB** (heap_4). All task
+stacks, TCBs, queue control blocks, and `pvPortMalloc` allocations come
+out of this one pool. Check `xFreeBytesRemaining` via SWD after boot.
+Trajectory: 32 → 48 → 56 KB on 2026-04-27 (PSRAM relocation freed
+15 KB MSP-guard slack); 56 → 53 KB on 2026-04-29 to offset the 4 KB
+SEGGER RTT up-buffer enlargement. **See `core1-memory-budget.md` §3
+for the authoritative current allocation table.**
 
-Current post-boot allocation (M3.4.2):
+Snapshot post-boot allocation (M3.4.2 era — historical, see budget doc for current):
 
 | Consumer              | Bytes  |
 |-----------------------|--------|

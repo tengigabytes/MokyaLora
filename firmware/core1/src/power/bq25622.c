@@ -17,6 +17,7 @@
 #include "task.h"
 
 #include "i2c_bus.h"
+#include "notification.h"
 
 /* ── I2C address ─────────────────────────────────────────────────────────── */
 #define BQ25622_ADDR          0x6Bu
@@ -48,6 +49,12 @@
 
 /* CTRL3 bitfields */
 #define CTRL3_BATFET_CTRL_MASK (0x3u)     /* bits [1:0] */
+#define CTRL3_BATFET_DLY       (1u << 2)  /* 0=25 ms, 1=12.5 s (POR=1) */
+#define CTRL3_BATFET_WVBUS     (1u << 3)  /* 1 → BATFET reset works while
+                                           * VBUS is present.  Without this
+                                           * bit, BATFET_CTRL=11 is silently
+                                           * ignored when VBUS > UVLO
+                                           * (SLUSEG2D Table 8-6).         */
 
 /* ADC_CTRL value — ADC_EN=1, ADC_RATE=0 (continuous), SAMPLE=00 (12-bit),
  * ADC_AVG=0 (single), reserved bits=0. */
@@ -292,7 +299,47 @@ static void poll_once(bq25622_state_t *s)
 
     s->i2c_fail_count = 0;
     s->online = true;
+
+    /* P0-4 fix: release the power bus BEFORE calling notification_event.
+     * The notif resolver may dispatch to lm27965_set_led_*() which also
+     * acquires MOKYA_I2C_POWER. The bus mutex is non-recursive, so re-
+     * acquiring from the same task = deadlock-with-portMAX_DELAY. The
+     * earlier code held the mutex through the notif call and worked only
+     * when NOTIF_EVENT_CHARGE/LOW_BATT mode resolved to NONE; once the
+     * persisted notif_settings carry a non-OFF mode the lvgl_task that
+     * came up next blocked forever in lm27965_init.
+     *
+     * Snapshot the values needed by the edge-trigger logic into locals so
+     * the post-release block reads consistent state.                    */
+    bool vbus_present_now = (s->vbus_stat != 0u);
+    uint16_t vbat_mv_now  = s->vbat_mv;
     i2c_bus_release(MOKYA_I2C_POWER);
+
+    /* Phase 8 — edge-triggered notifications. Compare against the
+     * previous tick's snapshot kept in static state. The notification
+     * core's master/DnD/per-event mode resolves the actuator. */
+    {
+        static bool s_prev_vbus_present = false;
+        static bool s_prev_low_batt     = false;
+        if (vbus_present_now != s_prev_vbus_present) {
+            notification_event(NOTIF_EVENT_CHARGE, 0xFFu, 0u);
+            s_prev_vbus_present = vbus_present_now;
+        }
+        /* 3.4 V is the user-experience low-batt threshold (well above
+         * the 3.0 V hardware cut-off). Sticky once tripped until vbat
+         * recovers above 3.55 V to avoid flapping. The vbat>100 mV
+         * lower bound suppresses the no-battery / unmeasured branch
+         * (G-4 false-latch reference saved in memory). */
+        bool low = vbus_present_now ? false
+                                    : (vbat_mv_now > 100u && vbat_mv_now < 3400u);
+        bool clear = (vbat_mv_now > 3550u);
+        if (low && !s_prev_low_batt) {
+            notification_event(NOTIF_EVENT_LOW_BATT, 0xFFu, 0u);
+            s_prev_low_batt = true;
+        } else if (clear) {
+            s_prev_low_batt = false;
+        }
+    }
     return;
 
 fail:
@@ -408,6 +455,33 @@ bool bq25622_set_batfet_mode(bq25622_batfet_mode_t mode)
     if (r >= 0) {
         v = (uint8_t)((v & (uint8_t)~CTRL3_BATFET_CTRL_MASK)
                       | ((uint8_t)mode & CTRL3_BATFET_CTRL_MASK));
+        r = reg_write_u8(bus, REG_CHARGER_CTRL3, v);
+    }
+
+    i2c_bus_release(MOKYA_I2C_POWER);
+    return r >= 0;
+}
+
+bool bq25622_force_sysreset(void)
+{
+    /* Per SLUSEG2D §8.3.9.3 + Table 8-6: with VBUS present + no battery,
+     * BATFET_CTRL=11 (SYSRESET) is ignored unless BATFET_CTRL_WVBUS=1
+     * is set in the same register write.  Adding WVBUS makes the chip
+     * place the converter in HIZ for the duration of tBATFET_RST
+     * (430 ms typ); BATFET_DLY=0 collapses the action delay from
+     * 12.5 s POR default to 25 ms.  Total VSYS-down ≈ 455 ms, then
+     * auto-recovery — ~70× faster than the EN_HIZ + WDT timeout path. */
+    i2c_inst_t *bus = i2c_bus_acquire(MOKYA_I2C_POWER, portMAX_DELAY);
+    if (bus == NULL) return false;
+
+    uint8_t v;
+    int r = reg_read_u8(bus, REG_CHARGER_CTRL3, &v);
+    if (r >= 0) {
+        v = (uint8_t)((v & (uint8_t)~(CTRL3_BATFET_CTRL_MASK
+                                      | CTRL3_BATFET_DLY))
+                      | CTRL3_BATFET_WVBUS
+                      | ((uint8_t)BQ25622_BATFET_SYSRESET
+                         & CTRL3_BATFET_CTRL_MASK));
         r = reg_write_u8(bus, REG_CHARGER_CTRL3, v);
     }
 

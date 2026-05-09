@@ -20,6 +20,8 @@
 #include "task.h"
 
 #include "i2c_bus.h"
+#include "wall_clock.h"
+#include "mokya_trace.h"
 
 /* ── Constants ──────────────────────────────────────────────────────────── */
 
@@ -65,6 +67,29 @@ static teseo_rf_sat_t  s_rf_tmp[32];
 /* NMEA line accumulator */
 static char     s_line[LINE_BUF_SIZE];
 static uint16_t s_line_len;
+
+/* Raw NMEA line ring — published from dispatch_line() for the HW Diag
+ * "GNSS NMEA" page. SPSC: writer is gps_task, reader is lvgl_task; the
+ * monotonic seq lets the reader detect new content without locking.
+ * Stored in PSRAM .bss to avoid eating SRAM .bss budget (single
+ * consumer, no SWD inspection needed — UI reads via the public API
+ * teseo_get_raw_lines which copies under a mild fence). */
+#define TESEO_RAW_RING_DEPTH  16u
+#define TESEO_RAW_LINE_MAX    80u
+static char            s_raw_ring[TESEO_RAW_RING_DEPTH][TESEO_RAW_LINE_MAX]
+                                  __attribute__((section(".psram_bss")));
+static volatile uint8_t  s_raw_head;          /* next write slot */
+static volatile uint32_t s_raw_seq;           /* monotonic; bumps per line */
+
+/* Diagnostic breadcrumbs (SWD-readable) — bumped to verify the NMEA
+ * pipeline is alive end-to-end. Cheap u32s in .bss. */
+volatile uint32_t g_teseo_drain_calls    __attribute__((used)) = 0;
+volatile uint32_t g_teseo_drain_bus_null __attribute__((used)) = 0;
+volatile uint32_t g_teseo_drain_neg_r    __attribute__((used)) = 0;
+volatile uint32_t g_teseo_drain_zero_r   __attribute__((used)) = 0;
+volatile uint32_t g_teseo_drain_bytes    __attribute__((used)) = 0;
+volatile uint32_t g_teseo_dispatch_calls __attribute__((used)) = 0;
+volatile uint32_t g_teseo_dispatch_pass  __attribute__((used)) = 0;   /* passed checksum */
 
 /* Per-talker GSV accumulator — 4 slots cover GP / GL / GA / BD. */
 typedef struct {
@@ -207,6 +232,33 @@ static void parse_rmc(const char *body)
     if (nmea_field(body, 9, f, sizeof f) && f[0])
         s_state.utc_date = (uint32_t)atoi(f);
     s_state.sentence_count++;
+
+    /* Phase 9 — feed wall_clock from RMC. RMC carries both UTC date
+     * (ddmmyy) and UTC time (hhmmss), and the fix_valid flag tells us
+     * the GNSS engine trusts its own time. Only push when both fields
+     * look sane and the user has enabled GNSS sync. Throttle to once
+     * per RMC tick — wall_clock_set_unix_from_gnss is cheap so no
+     * extra rate-limit needed; the user-facing sync flag is the gate. */
+    if (s_state.fix_valid &&
+        s_state.utc_date != 0u && s_state.utc_time != 0u &&
+        wall_clock_gnss_sync_is_enabled())
+    {
+        wall_clock_civil_t c;
+        c.day      = (uint8_t)((s_state.utc_date / 10000u) % 100u);
+        c.month    = (uint8_t)((s_state.utc_date / 100u)   % 100u);
+        c.year     = (uint16_t)(2000u + (s_state.utc_date % 100u));
+        c.hour     = (uint8_t)((s_state.utc_time / 10000u) % 100u);
+        c.minute   = (uint8_t)((s_state.utc_time / 100u)   % 100u);
+        c.second   = (uint8_t)(s_state.utc_time % 100u);
+        c.reserved = 0;
+        if (c.year >= 2024 && c.year < 2100 &&
+            c.month >= 1 && c.month <= 12 &&
+            c.day   >= 1 && c.day   <= 31 &&
+            c.hour < 24 && c.minute < 60 && c.second < 60) {
+            uint64_t u = wall_clock_civil_to_unix(&c);
+            (void)wall_clock_set_unix_from_gnss(u);
+        }
+    }
 }
 
 static gsv_accum_t *gsv_accum_for(uint16_t talker)
@@ -294,6 +346,10 @@ typedef enum {
     TESEO_RESP_SETPAR_ERR,
     TESEO_RESP_SAVEPAR_OK,
     TESEO_RESP_SAVEPAR_ERR,
+    TESEO_RESP_LOWPOWER_OK,    /* $PSTMLOWPOWERON                  */
+    TESEO_RESP_LOWPOWER_ERR,   /* $PSTMLOWPOWERERROR               */
+    TESEO_RESP_STANDBYEN_OK,   /* $PSTMSTANDBYENABLEOK             */
+    TESEO_RESP_STANDBYEN_ERR,  /* $PSTMSTANDBYENABLEERROR          */
 } teseo_resp_t;
 
 static volatile teseo_resp_t s_last_resp;
@@ -394,13 +450,43 @@ static void parse_pstm_rf(const char *body)
 
 static void dispatch_pstm(const char *body)
 {
+    /* Instrumentation: trace only ack-class responses to commands we
+     * care about.  10 Hz diagnostic spam (PSTMNOISE / PSTMCPU /
+     * PSTMRF / PSTMNOTCHSTATUS) drowned the 4 KB RTT up-buffer and
+     * dropped 70 % of events on the prior capture; filtering keeps
+     * LP transition replies intact. */
+    if (memcmp(body, "PSTMLOWPOWER", 12) == 0 ||
+        memcmp(body, "PSTMSTANDBY",  11) == 0 ||
+        memcmp(body, "PSTMSAVEPAR",  11) == 0 ||
+        memcmp(body, "PSTMSETPAR",   10) == 0 ||
+        memcmp(body, "PSTMGPSRESTART", 14) == 0 ||
+        memcmp(body, "PSTMGPSSUSPEND", 14) == 0 ||
+        memcmp(body, "PSTMSRR", 7) == 0) {
+        TRACE("teseo", "rx", "%.60s", body);
+    }
     /* Matches run in decreasing length order so shorter prefixes don't
      * shadow longer ones (e.g. "PSTMSETPARERROR" before "PSTMSETPAR"). */
-    if (memcmp(body, "PSTMSAVEPARERROR", 16) == 0) {
+    if (memcmp(body, "PSTMSTANDBYENABLEERROR", 22) == 0) {
+        s_last_resp = TESEO_RESP_STANDBYEN_ERR;
+        s_last_resp_count++;
+    } else if (memcmp(body, "PSTMSTANDBYENABLEOK", 19) == 0) {
+        s_last_resp = TESEO_RESP_STANDBYEN_OK;
+        s_last_resp_count++;
+    } else if (memcmp(body, "PSTMSAVEPARERROR", 16) == 0) {
         s_last_resp = TESEO_RESP_SAVEPAR_ERR;
+        s_last_resp_count++;
+    } else if (memcmp(body, "PSTMLOWPOWERERROR", 17) == 0) {
+        s_last_resp = TESEO_RESP_LOWPOWER_ERR;
         s_last_resp_count++;
     } else if (memcmp(body, "PSTMSETPARERROR", 15) == 0) {
         s_last_resp = TESEO_RESP_SETPAR_ERR;
+        s_last_resp_count++;
+    } else if (memcmp(body, "PSTMLOWPOWERON", 14) == 0) {
+        /* Reply to $PSTMLOWPOWERONOFF — both enter and exit ack with
+         * this token (followed by config dump on enter; "OFF" on exit
+         * is folded into the same token by the spec, see UM2229
+         * §11.5.78). */
+        s_last_resp = TESEO_RESP_LOWPOWER_OK;
         s_last_resp_count++;
     } else if (memcmp(body, "PSTMSAVEPAROK", 13) == 0) {
         s_last_resp = TESEO_RESP_SAVEPAR_OK;
@@ -439,11 +525,45 @@ static void dispatch_pstm(const char *body)
      * dropped — no consumers yet. */
 }
 
+/* Mirror a checksum-valid NMEA line into the raw ring. Truncated to
+ * TESEO_RAW_LINE_MAX-1 chars + NUL. */
+static void raw_ring_publish(const char *line, uint16_t len)
+{
+    uint16_t n = len;
+    if (n >= TESEO_RAW_LINE_MAX) n = TESEO_RAW_LINE_MAX - 1u;
+    uint8_t slot = s_raw_head;
+    /* memcpy to PSRAM is fine — gps_task is the only writer. */
+    memcpy(s_raw_ring[slot], line, n);
+    s_raw_ring[slot][n] = '\0';
+    s_raw_head = (uint8_t)((slot + 1u) % TESEO_RAW_RING_DEPTH);
+    s_raw_seq++;
+}
+
+uint8_t teseo_get_raw_lines(char (*out)[TESEO_RAW_LINE_MAX], uint8_t max)
+{
+    /* Snapshot most-recent-first into the caller's buffer. */
+    uint8_t head = s_raw_head;
+    uint8_t take = max < TESEO_RAW_RING_DEPTH ? max : TESEO_RAW_RING_DEPTH;
+    for (uint8_t i = 0; i < take; i++) {
+        uint8_t slot = (uint8_t)((head + TESEO_RAW_RING_DEPTH - 1u - i) % TESEO_RAW_RING_DEPTH);
+        memcpy(out[i], s_raw_ring[slot], TESEO_RAW_LINE_MAX);
+    }
+    return take;
+}
+
+uint32_t teseo_get_raw_seq(void)
+{
+    return s_raw_seq;
+}
+
 static void dispatch_line(void)
 {
+    g_teseo_dispatch_calls++;
     if (s_line_len < 8) return;
     if (s_line[0] != '$') return;
     if (!nmea_verify(s_line, s_line_len)) return;
+    g_teseo_dispatch_pass++;
+    raw_ring_publish(s_line, s_line_len);
 
     const char *body = s_line + 1;   /* skip leading '$' */
 
@@ -506,7 +626,12 @@ static bool send_nmea(const char *body)
     uint8_t cs = nmea_xor(body, strlen(body));
     int n = snprintf(out, sizeof out, "$%s*%02X\r\n", body, cs);
     if (n <= 0 || n >= (int)sizeof out) return false;
-    return tx_command(out);
+    /* Instrumentation: emit every TX command so an RTT capture during
+     * an LP cycle shows the exact byte sequence the chip received. */
+    TRACE("teseo", "tx", "%s", body);
+    bool ok = tx_command(out);
+    if (!ok) TRACE("teseo", "tx_fail", "%s", body);
+    return ok;
 }
 
 /* ── Public API ─────────────────────────────────────────────────────────── */
@@ -526,18 +651,25 @@ bool teseo_init(void)
 
 bool teseo_poll(void)
 {
+    g_teseo_drain_calls++;
     i2c_inst_t *bus = i2c_bus_acquire(MOKYA_I2C_SENSOR, portMAX_DELAY);
-    if (bus == NULL) return false;
+    if (bus == NULL) {
+        g_teseo_drain_bus_null++;
+        return false;
+    }
     int r = i2c_read_timeout_us(bus, TESEO_ADDR, s_drain_buf,
                                 sizeof s_drain_buf, false, I2C_TIMEOUT_US);
     i2c_bus_release(MOKYA_I2C_SENSOR);
 
     if (r < 0) {
+        g_teseo_drain_neg_r++;
         if (s_state.i2c_fail_count < UINT32_MAX) s_state.i2c_fail_count++;
         if (s_state.i2c_fail_count >= FAIL_DISCONNECT_COUNT)
             s_state.online = false;
         return false;
     }
+    if (r == 0) g_teseo_drain_zero_r++;
+    g_teseo_drain_bytes += (uint32_t)r;
     for (int i = 0; i < r; ++i) {
         uint8_t c = s_drain_buf[i];
         if (c == NMEA_FILL_BYTE) continue;
@@ -568,6 +700,92 @@ static bool send_await(const char *body,
         if ((xTaskGetTickCount() - start) >= timeout) return false;
         vTaskDelay(pdMS_TO_TICKS(20));
     }
+}
+
+bool teseo_set_full_lowpower(bool on)
+{
+    /* UM2229 §10.2.36 $PSTMLOWPOWERONOFF — Active Periodic mode:
+     *   $PSTMLOWPOWERONOFF, <onOff>, <constMask>, <EHPE>, <maxSats>,
+     *                       <swConst>, <dutyEn>, <dutyPeriod>,
+     *                       <periodicMode>, <fixPeriod>, <numFix>,
+     *                       <ephRefresh>, <rtcCal>, <noFixTimeout>,
+     *                       <noFixOff>
+     *
+     * Rev A uses periodicMode=1 (Active Periodic), NOT periodicMode=3
+     * (Standby Periodic).  Reasons (see known-issues H-14):
+     *   - Mode 3 enters HW Standby (UM2229 §9.2.1: "ARM Core state and
+     *     on-board memories except backup RAM are lost"), which power-
+     *     gates the I2C slave.  Wake from HW Standby is only via WAKEUP
+     *     pin (LIV3FL pin 5), nReset pin 9, or VCC cycle — none routed
+     *     to the RP2350 on Rev A.  Bench-validated unrecoverable.
+     *   - Mode 1 keeps the ARM core alive in WFI on the RING oscillator
+     *     between fix windows (UM2229 §9.2 "ensure continuity of
+     *     software execution and maintain data").  I2C slave handler
+     *     stays runnable, so wake commands are reliably ack-able.
+     *
+     * fixPeriod=300 s: chip auto-runs a fix every 5 minutes; between
+     * fix windows it idles in WFI/RING-osc.  Worst-case host-command
+     * latency in IDLE = one fix_period; at fp=300 the average current
+     * is dominated by the WFI between-fix term (~99.5 % duty).
+     * Bench (Rev A, USB meter): between-fix steady state ~33 mA,
+     * fix burst ~50 mA for ~1.5 s every 300 s, time-averaged ~33 mA.
+     * 11 mA better than GPSSUSPEND's 44 mA. Test methodology note:
+     * sampling within ~5 s of IDLE entry catches the initial fix burst,
+     * not the WFI steady state — wait >10 s before reading.
+     *
+     * STANDBYENABLE / GPSSUSPEND are NOT issued — those are Mode 3 only
+     * (they switch the periodic state machine into Standby-allowed +
+     * park the engine).  Mode 1 manages its own engine cycling.
+     *
+     * Reply token: $PSTMLOWPOWERON (success) / $PSTMLOWPOWERERROR.
+     */
+    if (on) {
+        if (!send_await("PSTMLOWPOWERONOFF,1,1,0,0,0,0,0,1,300,0,0,0,0,0",
+                        TESEO_RESP_LOWPOWER_OK,
+                        TESEO_RESP_LOWPOWER_ERR,
+                        1500))
+            return false;
+        /* In Mode 1 the engine runs its own periodic cycle; we leave
+         * s_fix_rate untouched so wake doesn't issue a redundant
+         * GPSRESTART.  The cached rate still reflects the user-visible
+         * fix cadence requested via teseo_set_fix_rate(). */
+        return true;
+    }
+    /* Mode 1 exit: just disable LP. No standby-allowed flag to clear
+     * (we never set it).  Chip transitions back to continuous tracking
+     * at whatever rate s_fix_rate currently holds; engine never parked
+     * so no GPSRESTART needed. */
+    return send_await("PSTMLOWPOWERONOFF,0,1",
+                      TESEO_RESP_LOWPOWER_OK,
+                      TESEO_RESP_LOWPOWER_ERR,
+                      1500);
+}
+
+bool teseo_set_cyclic_lowpower(bool on)
+{
+    /* UM2229 §9.1 + §10.2.36 Cyclic Low-Power:
+     *   $PSTMLOWPOWERONOFF,1,<constMask>,0,0,0,1,<dutyPeriod>,0,0,0,0,0,0,0
+     *   ──────────────────────────────────────^─^^^^^^^^^^^^^^─────────^^
+     *                                       dutyEn dutyPeriod   periodicMode=0
+     *
+     * dutyPeriod = 3 s (Table 63 typical values 1/3/5).  EHPE-based
+     * dynamic suspension auto-stops cycling under poor sky (UM2229
+     * §9.1 Table 16) — bench will reveal whether indoor poor coverage
+     * cancels the savings.
+     *
+     * Reply: $PSTMLOWPOWERON / $PSTMLOWPOWERERROR.  Exit is the same
+     * disable form as Mode 1 — $PSTMLOWPOWERONOFF,0,1.
+     */
+    if (on) {
+        return send_await("PSTMLOWPOWERONOFF,1,1,0,0,0,1,3,0,0,0,0,0,0,0",
+                          TESEO_RESP_LOWPOWER_OK,
+                          TESEO_RESP_LOWPOWER_ERR,
+                          1500);
+    }
+    return send_await("PSTMLOWPOWERONOFF,0,1",
+                      TESEO_RESP_LOWPOWER_OK,
+                      TESEO_RESP_LOWPOWER_ERR,
+                      1500);
 }
 
 bool teseo_set_fix_rate(gnss_rate_t rate)
@@ -655,6 +873,346 @@ const teseo_rf_state_t  *teseo_get_rf_state(void)  { return &s_rf_state; }
  *   bit 30 (0x40000000) $PSTMNOTCHSTATUS
  * UM2229 §12.14 defines the mask positions. */
 #define RF_DEBUG_MSG_MASK_LOW  0x408000A8u
+
+/* ── Restart commands (no reply, fire-and-forget) ────────────────── */
+
+bool teseo_cold_start(void)  { return send_nmea("PSTMCOLDSTART"); }
+bool teseo_warm_start(void)  { return send_nmea("PSTMWARMSTART"); }
+bool teseo_hot_start(void)   { return send_nmea("PSTMHOTSTART");  }
+
+/* ── NVM ops ──────────────────────────────────────────────────────── */
+
+bool teseo_savepar(void)
+{
+    return send_await("PSTMSAVEPAR",
+                      TESEO_RESP_SAVEPAR_OK,
+                      TESEO_RESP_SAVEPAR_ERR,
+                      1500);
+}
+
+bool teseo_srr(void)
+{
+    return send_nmea("PSTMSRR");
+}
+
+bool teseo_restore_defaults(void)
+{
+    /* $PSTMRESTOREPAR has no documented OK/ERROR reply pair in UM2229,
+     * so fire-and-forget. Caller schedules a follow-up SRR. */
+    return send_nmea("PSTMRESTOREPAR");
+}
+
+/* ── Constellation presets (CDB-200 + CDB-227 bitmasks) ──────────── *
+ *
+ * UM2229 §12.18 documents the bit layout. We use SETPAR mode 1 (OR)
+ * and mode 2 (AND-NOT) to clear-then-set the constellation/SBAS bits
+ * without disturbing other features (Walking Mode, Stop Detection,
+ * RTCM, FDE, ...) that share the same configuration block. */
+
+/* CDB-200 bits we own:
+ *   b2  0x4         SBAS engine enable
+ *   b3  0x8         SBAS sat reporting in GSV
+ *   b16 0x10000     GPS constellation enable
+ *   b17 0x20000     GLONASS constellation enable
+ *   b18 0x40000     QZSS constellation enable
+ *   b21 0x200000    GLONASS use for positioning
+ *   b22 0x400000    GPS use for positioning
+ *   b23 0x800000    QZSS use for positioning */
+#define CDB200_CONST_MASK   0x00E7000Cu
+
+/* CDB-227 bits we own:
+ *   b7  0x80   Galileo enable
+ *   b8  0x100  Galileo use for positioning
+ *   b9  0x200  BeiDou enable
+ *   b10 0x400  BeiDou use for positioning */
+#define CDB227_CONST_MASK   0x00000780u
+
+static const struct {
+    uint32_t cdb200_set;
+    uint32_t cdb227_set;
+    const char *name;
+} k_const_presets[TESEO_CONST_PRESET_COUNT] = {
+    [TESEO_CONST_GPS]              = { 0x00410000u, 0x00000000u, "GPS" },
+    [TESEO_CONST_GLONASS]          = { 0x00220000u, 0x00000000u, "GLN" },
+    [TESEO_CONST_GALILEO]          = { 0x00000000u, 0x00000180u, "GAL" },
+    [TESEO_CONST_BEIDOU]           = { 0x00000000u, 0x00000600u, "BD" },
+    [TESEO_CONST_QZSS]             = { 0x00840000u, 0x00000000u, "QZSS" },
+    [TESEO_CONST_GPS_SBAS]         = { 0x0041000Cu, 0x00000000u, "GPS+SBAS" },
+    [TESEO_CONST_GPS_GAL_QZSS_GLN] = { 0x00E70000u, 0x00000180u, "GPS+GAL+QZSS+GLN" },
+    [TESEO_CONST_GPS_GAL_QZSS_BD]  = { 0x00C50000u, 0x00000780u, "GPS+GAL+QZSS+BD" },
+    [TESEO_CONST_GLN_BD]           = { 0x00220000u, 0x00000600u, "GLN+BD" },
+};
+
+bool teseo_set_constellation_preset(teseo_const_preset_t p)
+{
+    if (p >= TESEO_CONST_PRESET_COUNT) return false;
+
+    char body[48];
+    int n;
+
+    /* 1. CDB-200: AND-NOT clear constellation bits (mode 2). */
+    n = snprintf(body, sizeof body, "PSTMSETPAR,1200,%X,2", CDB200_CONST_MASK);
+    if (n <= 0 || n >= (int)sizeof body) return false;
+    if (!send_await(body, TESEO_RESP_SETPAR_OK, TESEO_RESP_SETPAR_ERR, 700))
+        return false;
+
+    /* 2. CDB-200: OR-set preset bits (mode 1). */
+    n = snprintf(body, sizeof body, "PSTMSETPAR,1200,%X,1",
+                 (unsigned)k_const_presets[p].cdb200_set);
+    if (n <= 0 || n >= (int)sizeof body) return false;
+    if (!send_await(body, TESEO_RESP_SETPAR_OK, TESEO_RESP_SETPAR_ERR, 700))
+        return false;
+
+    /* 3. CDB-227: AND-NOT clear. */
+    n = snprintf(body, sizeof body, "PSTMSETPAR,1227,%X,2", CDB227_CONST_MASK);
+    if (!send_await(body, TESEO_RESP_SETPAR_OK, TESEO_RESP_SETPAR_ERR, 700))
+        return false;
+
+    /* 4. CDB-227: OR-set preset bits. */
+    n = snprintf(body, sizeof body, "PSTMSETPAR,1227,%X,1",
+                 (unsigned)k_const_presets[p].cdb227_set);
+    if (!send_await(body, TESEO_RESP_SETPAR_OK, TESEO_RESP_SETPAR_ERR, 700))
+        return false;
+
+    /* 5. Persist + reboot. */
+    if (!send_await("PSTMSAVEPAR",
+                    TESEO_RESP_SAVEPAR_OK, TESEO_RESP_SAVEPAR_ERR, 1500))
+        return false;
+    (void)send_nmea("PSTMSRR");
+    return true;
+}
+
+/* GETPAR helper: send "PSTMGETPAR,1<id>", wait for reply, parse value
+ * as base-0 (auto-detect 0x hex or decimal). */
+static bool getpar_u32(uint16_t cdb_id, uint32_t *out)
+{
+    if (out == NULL) return false;
+    s_last_getpar_valid = false;
+
+    char body[24];
+    int n = snprintf(body, sizeof body, "PSTMGETPAR,1%u", (unsigned)cdb_id);
+    if (n <= 0 || n >= (int)sizeof body) return false;
+    if (!send_nmea(body)) return false;
+
+    TickType_t start = xTaskGetTickCount();
+    while ((xTaskGetTickCount() - start) < pdMS_TO_TICKS(500)) {
+        (void)teseo_poll();
+        if (s_last_getpar_valid) {
+            *out = (uint32_t)strtoul(s_last_getpar_value, NULL, 0);
+            return true;
+        }
+        vTaskDelay(pdMS_TO_TICKS(20));
+    }
+    return false;
+}
+
+bool teseo_get_constellation_raw(uint32_t *cdb200, uint32_t *cdb227)
+{
+    if (cdb200 == NULL || cdb227 == NULL) return false;
+    if (!getpar_u32(200, cdb200)) return false;
+    if (!getpar_u32(227, cdb227)) return false;
+    return true;
+}
+
+/* ── Tracking / positioning thresholds + notch filter ────────────── */
+
+/* SETPAR with decimal int value, mode 0 (overwrite). Used for scalar
+ * parameters like mask angle and C/N0 thresholds. */
+static bool setpar_int(uint16_t cdb_id, int32_t value)
+{
+    char body[40];
+    int n = snprintf(body, sizeof body, "PSTMSETPAR,1%u,%d",
+                     (unsigned)cdb_id, (int)value);
+    if (n <= 0 || n >= (int)sizeof body) return false;
+    return send_await(body, TESEO_RESP_SETPAR_OK, TESEO_RESP_SETPAR_ERR, 700);
+}
+
+/* SETPAR with hex bitmap value + explicit mode. Used for bitfield
+ * parameters (mode 0=overwrite, 1=OR-set, 2=AND-NOT-clear). */
+static bool setpar_hex(uint16_t cdb_id, uint32_t value, uint8_t mode)
+{
+    char body[40];
+    int n = snprintf(body, sizeof body, "PSTMSETPAR,1%u,%X,%u",
+                     (unsigned)cdb_id, (unsigned)value, (unsigned)mode);
+    if (n <= 0 || n >= (int)sizeof body) return false;
+    return send_await(body, TESEO_RESP_SETPAR_OK, TESEO_RESP_SETPAR_ERR, 700);
+}
+
+bool teseo_set_mask_angle(uint8_t deg)
+{
+    if (deg > 30u) deg = 30u;
+    return setpar_int(104, (int32_t)deg);
+}
+
+bool teseo_set_tracking_cn0(uint8_t dB)
+{
+    if (dB > 40u) dB = 40u;
+    return setpar_int(105, (int32_t)dB);
+}
+
+bool teseo_set_positioning_cn0(uint8_t dB)
+{
+    if (dB > 40u) dB = 40u;
+    return setpar_int(132, (int32_t)dB);
+}
+
+bool teseo_set_position_mask_angle(uint8_t deg)
+{
+    if (deg > 30u) deg = 30u;
+    return setpar_int(198, (int32_t)deg);
+}
+
+bool teseo_set_integrity_check(uint8_t bits)
+{
+    return setpar_hex(272, bits & 0x03u, 0u);
+}
+
+bool teseo_set_notch_filter(uint8_t mode_bits)
+{
+    return setpar_hex(125, mode_bits & 0x1Fu, 0u);
+}
+
+bool teseo_getpar_u32(uint16_t cdb_id, uint32_t *out)
+{
+    return getpar_u32(cdb_id, out);
+}
+
+/* ── NMEA output customisation ───────────────────────────────────── */
+
+/* CDB-131 NMEA Talker ID — second char of GP/GN/GA/etc. UM2229 §12.11. */
+bool teseo_set_talker_id(char id)
+{
+    /* Only ASCII upper alpha is sane; clamp to {P,N,A,B,L} which are
+     * the documented values (GP/GN/GA/GB/GL). */
+    if (id < 'A' || id > 'Z') id = 'P';
+    /* Talker ID written as ASCII char via SETPAR. UM2229 doesn't show
+     * the format explicitly — based on similar single-char CDBs, write
+     * the integer ASCII value. */
+    return setpar_int(131, (int32_t)(uint8_t)id);
+}
+
+/* NMEA output preset — driver intentionally only modifies the RF debug
+ * subset (low bits 3/5/7/23/30 per the same mask used by
+ * teseo_enable_rf_debug_messages). Standard NMEA messages (GGA/RMC/GSV
+ * etc.) live on the Teseo NVM at factory defaults; we use mode 1 (OR)
+ * to ADD the RF debug bits or mode 2 (AND-NOT) to REMOVE them, so
+ * factory NMEA is untouched. UM2229's bit table for low 32 bits has
+ * known mis-rendering issues; trust this driver's mask interpretation
+ * which has been verified against actual Teseo behavior. */
+/* ── Odometer / Data logger / Geofence ───────────────────────────── */
+
+bool teseo_set_odometer_cfg(const teseo_odometer_cfg_t *cfg)
+{
+    if (cfg == NULL) return false;
+    /* Pack: bits 0/1/2 + bits 16..31 alarm distance. */
+    uint32_t v = 0u;
+    if (cfg->enabled_on_boot) v |= 0x1u;
+    if (cfg->nmea_enabled)    v |= 0x2u;
+    if (cfg->autostart)       v |= 0x4u;
+    v |= ((uint32_t)cfg->alarm_m & 0xFFFFu) << 16;
+    char body[40];
+    int n = snprintf(body, sizeof body, "PSTMSETPAR,1270,%X,0",
+                     (unsigned)v);
+    if (n <= 0 || n >= (int)sizeof body) return false;
+    return send_await(body, TESEO_RESP_SETPAR_OK, TESEO_RESP_SETPAR_ERR, 700);
+}
+
+bool teseo_get_odometer_cfg(teseo_odometer_cfg_t *cfg)
+{
+    if (cfg == NULL) return false;
+    uint32_t v;
+    if (!getpar_u32(270, &v)) return false;
+    cfg->enabled_on_boot = (v & 0x1u) != 0u;
+    cfg->nmea_enabled    = (v & 0x2u) != 0u;
+    cfg->autostart       = (v & 0x4u) != 0u;
+    cfg->alarm_m         = (uint16_t)((v >> 16) & 0xFFFFu);
+    return true;
+}
+
+bool teseo_set_logger_cfg(const teseo_logger_cfg_t *cfg)
+{
+    if (cfg == NULL) return false;
+    /* CDB-266: bit 0 = enabled-on-boot. Other bits left untouched via
+     * mode 1 / mode 2. */
+    char body[40];
+    int n = snprintf(body, sizeof body, "PSTMSETPAR,1266,%X,%u",
+                     0x1u, cfg->enabled_on_boot ? 1u : 2u);
+    if (n <= 0 || n >= (int)sizeof body) return false;
+    if (!send_await(body, TESEO_RESP_SETPAR_OK, TESEO_RESP_SETPAR_ERR, 700))
+        return false;
+    /* CDB-267: minimal distance (low 16 bits). Mode 0 overwrite; UM2229
+     * §12.37 says other bits are reserved → safe to clear them. */
+    n = snprintf(body, sizeof body, "PSTMSETPAR,1267,%X,0",
+                 (unsigned)(cfg->min_distance_m & 0xFFFFu));
+    if (n <= 0 || n >= (int)sizeof body) return false;
+    return send_await(body, TESEO_RESP_SETPAR_OK, TESEO_RESP_SETPAR_ERR, 700);
+}
+
+bool teseo_get_logger_cfg(teseo_logger_cfg_t *cfg)
+{
+    if (cfg == NULL) return false;
+    uint32_t v;
+    if (!getpar_u32(266, &v)) return false;
+    cfg->enabled_on_boot = (v & 0x1u) != 0u;
+    if (!getpar_u32(267, &v)) return false;
+    cfg->min_distance_m = (uint16_t)(v & 0xFFFFu);
+    return true;
+}
+
+bool teseo_get_geofence_master(uint32_t *cdb268_raw)
+{
+    return getpar_u32(268, cdb268_raw);
+}
+
+bool teseo_get_geofence_circle(uint8_t idx, teseo_geofence_circle_t *out)
+{
+    if (out == NULL || idx > 3u) return false;
+    /* Each circle uses 3 consecutive CDBs starting at 314: lat, lon, radius. */
+    uint16_t base = 314u + (uint16_t)idx * 3u;
+    uint32_t v;
+    if (!getpar_u32(base + 0u, &v)) return false;
+    out->lat_e7   = (int32_t)v;
+    if (!getpar_u32(base + 1u, &v)) return false;
+    out->lon_e7   = (int32_t)v;
+    if (!getpar_u32(base + 2u, &v)) return false;
+    out->radius_m = v;
+    /* Master CDB-268 has per-circle enable bits at b8..b11. */
+    uint32_t master;
+    if (!getpar_u32(268, &master)) {
+        out->enabled = false;
+    } else {
+        out->enabled = (master & (1u << (8u + idx))) != 0u;
+    }
+    return true;
+}
+
+bool teseo_set_nmea_preset(teseo_nmea_preset_t p)
+{
+    char body[48];
+    int n;
+    uint8_t mode;
+
+    if (p == TESEO_NMEA_PRESET_DEBUG) {
+        mode = 1u;   /* OR — set RF debug bits */
+    } else {
+        /* MINIMAL/NORMAL/FULL all collapse to "factory NMEA, no RF debug"
+         * because we cannot bit-twiddle standard NMEA without reliable
+         * bit positions; presented as 4 menu items for UX clarity but
+         * functionally identical. */
+        mode = 2u;   /* AND-NOT — clear RF debug bits */
+    }
+    n = snprintf(body, sizeof body, "PSTMSETPAR,1231,%X,%u",
+                 0x408000A8u, (unsigned)mode);
+    if (n <= 0 || n >= (int)sizeof body) return false;
+    if (!send_await(body, TESEO_RESP_SETPAR_OK, TESEO_RESP_SETPAR_ERR, 700))
+        return false;
+
+    if (!send_await("PSTMSAVEPAR",
+                    TESEO_RESP_SAVEPAR_OK, TESEO_RESP_SAVEPAR_ERR, 1500))
+        return false;
+    (void)send_nmea("PSTMSRR");
+    return true;
+}
 
 bool teseo_enable_rf_debug_messages(bool on)
 {
