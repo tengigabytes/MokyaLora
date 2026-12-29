@@ -48,6 +48,7 @@ Phase 2 milestones M1–M3 ✅, M5 Phase 1+2+3 ✅, B2 step 1 ✅. See
 | Document | Description |
 |----------|-------------|
 | [Schematic (PDF)](hardware/production/rev-a/pdf/MokyaLora.pdf) | Full schematic — all 13 sheets |
+| [Keyboard matrix](https://ecadforge.app/?url=https%3A%2F%2Fgithub.com%2Ftengigabytes%2FMokyaLora%2Fblob%2Fmain%2Fhardware%2Fkicad%2FKeyBoard.kicad_sch&view=schematic) · [LoRa radio](https://ecadforge.app/?url=https%3A%2F%2Fgithub.com%2Ftengigabytes%2FMokyaLora%2Fblob%2Fmain%2Fhardware%2Fkicad%2FLORA.kicad_sch&view=schematic) | Open individual KiCad sheets in the browser |
 | [Assembly Drawing (PDF)](hardware/production/rev-a/pdf/MokyaLora__Assembly.pdf) | Component placement drawing |
 | [Bill of Materials (CSV)](hardware/production/rev-a/MokyaLora.csv) | Rev A BOM |
 | [Board 3D Model (STEP)](hardware/production/rev-a/MokyaLora.step) | Full-board STEP export |
